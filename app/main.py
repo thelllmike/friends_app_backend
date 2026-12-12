@@ -74,3 +74,23 @@ if os.path.isdir(DASHBOARD_DIR):
         return RedirectResponse("/dashboard/")
 
     app.mount("/dashboard", StaticFiles(directory=DASHBOARD_DIR, html=True), name="dashboard")
+
+
+# ---- Public legal pages (linked from the apps and the Google sign-in consent screen) ---------------
+LEGAL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "legal")
+LEGAL_CSP = "default-src 'none'; style-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+_LEGAL = {"/privacy": ("privacy.html", "text/html; charset=utf-8"), "/terms": ("terms.html", "text/html; charset=utf-8"),
+          "/legal.css": ("legal.css", "text/css; charset=utf-8")}
+
+
+def _legal_page(name: str, media_type: str):
+    async def page() -> Response:
+        with open(os.path.join(LEGAL_DIR, name), "rb") as f:
+            body = f.read()
+        return Response(body, media_type=media_type,
+                        headers={"Content-Security-Policy": LEGAL_CSP, "Cache-Control": "public, max-age=3600"})
+    return page
+
+
+for _path, (_name, _type) in _LEGAL.items():
+    app.add_api_route(_path, _legal_page(_name, _type), methods=["GET", "HEAD"], include_in_schema=False)
