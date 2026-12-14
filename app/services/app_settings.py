@@ -23,7 +23,8 @@ DEFAULTS: dict[str, Any] = {
     "report_threshold": 3,  # distinct reporters ...
     "report_window_hours": 24,  # ... within this window -> auto temp ban
     "auto_ban_hours": 24,
-    "recent_match_minutes": 10,  # don't rematch the same pair within N minutes
+    "recent_match_minutes": 10,
+    "country_fallback_seconds": 8,  # with a country filter, match anyone after this long (0 = country only)  # don't rematch the same pair within N minutes
     "supported_languages": ["en", "es", "pt", "fr", "de", "it", "ru", "tr", "ar", "hi", "id", "ja", "ko", "zh"],
 }
 _CACHE_KEY = "app_settings"

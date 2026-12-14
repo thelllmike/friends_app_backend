@@ -116,3 +116,26 @@ async def test_all_features_free_switch():
                 await w.close()
         finally:
             set_setting("all_features_free", False)
+
+
+async def test_country_falls_back_to_anyone():
+    """Wanting France with only a US person online: after country_fallback_seconds we match them anyway."""
+    set_setting("country_fallback_seconds", 2)
+    try:
+        with client() as c:
+            a = signup(c, profile={"country": "US"})
+            b = signup(c, profile={"country": "US"})
+        wa, wb = await online(a), await online(b)
+        await send(wa, type="join_queue", filters={"country": "FR"})
+        s = await expect(wa, "searching")
+        assert s["filters"]["country"] == "FR" and s["country_relaxed"] is False
+        await send(wb, type="join_queue")
+        await expect(wb, "searching")
+        await expect_none(wa, "matched", 1)  # still country-only for the first seconds
+        relaxed = await expect(wa, "searching", timeout=4)
+        assert relaxed["country_relaxed"] is True and relaxed["filters"]["country"] == "Anywhere"
+        assert (await expect(wa, "matched"))["partner"]["id"] == b["user"]["id"]
+        for w in (wa, wb):
+            await w.close()
+    finally:
+        set_setting("country_fallback_seconds", 8)

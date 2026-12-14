@@ -132,11 +132,13 @@ def test_settings_and_plan_prices():
         s = c.put("/admin/settings", json={"values": {"report_threshold": 4}}, headers=root).json()
         assert s["report_threshold"] == 4
         c.put("/admin/settings", json={"values": {"report_threshold": 3}}, headers=root)
+        before = next(x for x in c.get("/premium/plans").json()["plans"] if x["code"] == "month")
         p = c.patch("/admin/plans/month", json={"price_cents": 1499, "currency": "eur"}, headers=root).json()
         assert p["price_cents"] == 1499 and p["currency"] == "EUR"
         month = next(x for x in c.get("/premium/plans").json()["plans"] if x["code"] == "month")
         assert month["price_cents"] == 1499
-        c.patch("/admin/plans/month", json={"price_cents": 1299, "currency": "USD"}, headers=root)
+        c.patch("/admin/plans/month", json={"price_cents": before["price_cents"], "currency": before["currency"]},
+                headers=root)
 
 
 async def test_recent_calls_and_online_history():
