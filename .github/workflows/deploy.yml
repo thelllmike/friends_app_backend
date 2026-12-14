@@ -36,9 +36,15 @@ jobs:
           cd /opt/friends
           git fetch --quiet origin auto-next
           git checkout --quiet auto-next
+          OLD=$(git rev-parse HEAD)
           git merge --ff-only --quiet origin/auto-next
           echo "now at $(git log --oneline -1)"
           docker compose up -d --build --remove-orphans
+          # Caddy reads its bind-mounted Caddyfile only when the container starts: recreate it when the file changed.
+          if ! git diff --quiet "$OLD" HEAD -- Caddyfile; then
+            echo "Caddyfile changed: recreating caddy"
+            docker compose up -d --force-recreate --no-deps caddy
+          fi
           docker image prune -f >/dev/null
           for i in $(seq 1 30); do
             if docker compose exec -T api python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health').status==200 else 1)" 2>/dev/null; then

@@ -65,6 +65,7 @@
 	}
 }
 
+# (Deploys recreate the caddy container when this file changes; see .github/workflows/deploy.yml.)
 # Admin dashboard + admin API, reached only through Cloudflare (DNS record proxied, Cloudflare Access login in
 # front). The API also checks Cloudflare's signed token, so hitting this server directly doesn't get in.
 # Cloudflare talks to us over HTTPS (SSL mode "Full"); people see Cloudflare's certificate, so an internal one is enough.
