@@ -21,7 +21,7 @@ PHOTO_MAX_SIDE = 768
 
 @router.get("", response_model=MeOut)
 async def get_me(user: User = Depends(get_current_user_allow_banned)) -> MeOut:
-    return users.me_out(user)
+    return await users.me_out(user)
 
 
 @router.patch("", response_model=MeOut)
@@ -40,7 +40,7 @@ async def update_profile(body: ProfileUpdate, user: User = Depends(get_current_u
         user.onboarding_step = 3
     await db.commit()
     await db.refresh(user)
-    return users.me_out(user)
+    return await users.me_out(user)
 
 
 @router.put("/onboarding", response_model=MeOut)
@@ -52,7 +52,7 @@ async def set_onboarding(body: OnboardingStep, user: User = Depends(get_current_
     user.onboarding_completed = body.completed
     await db.commit()
     await db.refresh(user)
-    return users.me_out(user)
+    return await users.me_out(user)
 
 
 @router.post("/photo", response_model=MeOut)
@@ -78,7 +78,7 @@ async def upload_photo(file: UploadFile = File(...), user: User = Depends(get_cu
     await db.commit()
     users.delete_photo_file(old)
     await db.refresh(user)
-    return users.me_out(user)
+    return await users.me_out(user)
 
 
 @router.delete("/photo", response_model=MeOut)
@@ -87,7 +87,7 @@ async def delete_photo(user: User = Depends(get_current_user), db: AsyncSession 
     await db.commit()
     users.delete_photo_file(old)
     await db.refresh(user)
-    return users.me_out(user)
+    return await users.me_out(user)
 
 
 @router.delete("", status_code=204)

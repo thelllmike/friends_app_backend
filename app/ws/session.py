@@ -7,6 +7,8 @@ Client -> server                     Server -> client
   ice_candidate {candidate}            partner_left, call_ended, left_queue
   chat {text, client_msg_id}           error {code, message}, pong
   next / leave / ping
+
+filters: {country, gender, topics}; topics are search keywords (see services/topics.py).
 """
 import asyncio
 import logging
@@ -22,7 +24,7 @@ from app.core.rate_limit import hit
 from app.models.user import User
 from app.schemas.common import COUNTRY_CODES
 from app.schemas.user import photo_url
-from app.services import app_settings, blocks
+from app.services import app_settings, blocks, topics as topics_svc
 from app.services import matchmaking as mm
 from app.ws.manager import CLOSE_RATE_LIMIT, manager
 
@@ -109,7 +111,7 @@ class Session:
             if not user.profile_complete:
                 raise WSError("profile_incomplete", "Complete your profile before searching")
             excluded = await blocks.excluded_ids(db, user.id)
-            premium = user.is_premium()
+            premium = user.is_premium() or bool(flags["all_features_free"])
             ticket_base = dict(uid=self.uid, sid=self.sid, platform=self.platform,
                                display_name=user.display_name, age=user.age, country=user.country,
                                gender=user.gender, photo_url=photo_url(user.photo_path),
@@ -117,9 +119,12 @@ class Session:
 
         want_country, want_gender, ignored = self._resolve_filters(raw_filters, premium, flags)
         self.filters = raw_filters or {}
-        ticket = mm.Ticket(**ticket_base, want_country=want_country, want_gender=want_gender)
+        topics = await topics_svc.clean((raw_filters or {}).get("topics"))
+        ticket = mm.Ticket(**ticket_base, want_country=want_country, want_gender=want_gender, topics=topics)
+        await topics_svc.record(self.uid, topics)
         await self.send({"type": "searching", "filters": {"country": want_country or "Anywhere",
                                                           "gender": want_gender or "Anywhere"},
+                         "topics": topics,
                          "filters_ignored": ignored, "premium": premium,
                          "timeout_seconds": settings.search_timeout_seconds})
         match = await mm.join_and_match(ticket, priority=bool(flags["priority_matching_enabled"]))
@@ -245,7 +250,8 @@ class Session:
 async def notify_match(m: mm.Match) -> None:
     for me, other, role in ((m.caller, m.callee, "caller"), (m.callee, m.caller, "callee")):
         await manager.send(me.uid, {"type": "matched", "room_id": m.room_id, "role": role,
-                                    "partner": other.public(), "shared_interests": m.shared}, me.sid)
+                                    "partner": other.public(), "shared_interests": m.shared,
+                                    "shared_topics": m.shared_topics}, me.sid)
 
 
 # Reasons the partner is allowed to see; report/block are private.

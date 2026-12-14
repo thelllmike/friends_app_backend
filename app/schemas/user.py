@@ -79,6 +79,7 @@ class MeOut(BaseModel):
     onboarding_completed: bool
     profile_complete: bool
     is_premium: bool
+    features_free: bool = False  # every Premium feature is free for everyone right now
     premium_until: datetime | None
     created_at: datetime
 

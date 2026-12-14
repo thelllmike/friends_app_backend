@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 FEATURES = [
     {"id": "gender_filter", "title": "Gender filter", "description": "Choose who you meet"},
     {"id": "priority_matching", "title": "Priority matching", "description": "Skip the line and match faster"},
+    {"id": "nudity_protection", "title": "Nudity protection", "description": "Blur and skip nudity automatically"},
 ]
 
 
@@ -44,3 +45,11 @@ class RestoreIn(BaseModel):
     # Google: purchase tokens from queryPurchasesAsync; Apple: original transaction ids from StoreKit
     purchases: list[VerifyGoogle] | None = None
     transaction_ids: list[str] | None = Field(default=None, max_length=20)
+
+
+class PayPalOrderIn(BaseModel):
+    plan: str = Field(min_length=1, max_length=20)
+
+
+class PayPalCaptureIn(BaseModel):
+    order_id: str = Field(min_length=1, max_length=64)

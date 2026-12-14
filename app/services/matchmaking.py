@@ -6,14 +6,15 @@ room:{room_id}        HASH  caller, callee, sid:{uid}, matched_at, connected_at,
 user_room:{uid}       STRING room_id
 recent:{a}:{b}        STRING (TTL) pair matched recently -> don't rematch
 
-Every queue mutation (join / match / leave) runs under the `mm:lock` Redis lock so concurrent workers
-can never hand the same user to two rooms.
+Matching and leaving are single Lua scripts, so Redis runs each atomically: a waiting user can never be
+handed to two rooms, and there is no global lock to queue behind (load test: a lock held across the scan
+and a DB write stalled matching at ~1.9k users on one CPU). The call's database record is written after.
 """
 import json
 import logging
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from app.core.config import settings
@@ -25,7 +26,6 @@ from app.schemas.common import INTERESTS
 log = logging.getLogger("friends.mm")
 PREMIUM_BONUS = 1_000_000_000  # seconds; premium tickets always sort before free ones
 ROOM_TTL = 12 * 3600
-LOCK = "mm:lock"
 # Delete KEYS[1] only if it still equals ARGV[1] (don't clobber a newer room pointer).
 _DEL_IF_EQ = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end"
 
@@ -45,6 +45,7 @@ class Ticket:
     want_gender: str | None
     premium: bool
     excluded: list[str]
+    topics: list[str] = field(default_factory=list)  # search keywords; a shared one is matched first
 
     def to_redis(self) -> dict[str, str]:
         d = self.__dict__.copy()
@@ -57,10 +58,6 @@ class Ticket:
     def public(self) -> dict:
         return {"id": self.uid, "display_name": self.display_name, "age": self.age, "country": self.country,
                 "photo_url": self.photo_url}
-
-
-def _lock():
-    return redis.lock(LOCK, timeout=5, blocking_timeout=5)
 
 
 def _pair_key(a: str, b: str) -> str:
@@ -89,53 +86,107 @@ class Match:
     caller: Ticket
     callee: Ticket
     shared: list[str]
+    matched_at: datetime | None = None
+    shared_topics: list[str] = field(default_factory=list)
 
 
 async def join_and_match(t: Ticket, priority: bool) -> Match | None:
     """Enqueue `t` and try to pair it immediately with the best waiting candidate."""
-    async with _lock():
-        score = time.time() - (PREMIUM_BONUS if (t.premium and priority) else 0)
-        candidates = [c for c in await redis.zrange("mm:queue", 0, settings.queue_scan_limit - 1) if c != t.uid]
-        if candidates:
-            async with redis.pipeline(transaction=False) as p:
-                for c in candidates:
-                    p.hgetall(f"mm:ticket:{c}")
-                    p.exists(_pair_key(t.uid, c))
-                res = await p.execute()
-            for i, c in enumerate(candidates):
-                h, recent = res[2 * i], res[2 * i + 1]
-                if not h:
-                    await redis.zrem("mm:queue", c)  # orphan entry
-                    continue
-                other = Ticket.from_redis(h)
-                if recent or not compatible(t, other):
-                    continue
-                # Pair found: remove the waiting user, never enqueue the joiner.
-                await redis.zrem("mm:queue", c)
-                await redis.delete(f"mm:ticket:{c}", f"mm:ticket:{t.uid}")
-                await redis.zrem("mm:queue", t.uid)
-                return await _create_room(caller=t, callee=other)
-        # No partner yet: wait in the queue.
-        async with redis.pipeline(transaction=True) as p:
-            p.delete(f"mm:ticket:{t.uid}")
-            p.hset(f"mm:ticket:{t.uid}", mapping=t.to_redis())
-            p.expire(f"mm:ticket:{t.uid}", 600)
-            p.zadd("mm:queue", {t.uid: score})
-            await p.execute()
+    match = await _join_atomic(t, priority)
+    if match:
+        await _record_room(match)
+    return match
+
+
+# KEYS: none (keys are derived; single-node Redis). ARGV: uid, score, scan_limit, country, gender,
+# want_country, want_gender, excluded(json list), topics(json list), then the ticket's hash as field/value
+# pairs. Ticket hash values are JSON-encoded. With topics, the first compatible candidate sharing one wins,
+# else the first compatible candidate (topics never make anyone wait). Returns the claimed partner's ticket
+# (flat field/value list), or false after enqueuing the joiner.
+_JOIN_LUA = """
+local uid, score, limit = ARGV[1], ARGV[2], tonumber(ARGV[3])
+local country, gender, want_country, want_gender = ARGV[4], ARGV[5], ARGV[6], ARGV[7]
+local mine_excl = {}
+for _, x in ipairs(cjson.decode(ARGV[8])) do mine_excl[x] = true end
+local my_topics, have_topics = {}, false
+for _, x in ipairs(cjson.decode(ARGV[9])) do my_topics[x] = true have_topics = true end
+local chosen, fallback = nil, nil
+local function val(v) if v == nil or v == false then return nil end local d = cjson.decode(v)
+  if d == cjson.null then return nil end return d end
+local candidates = redis.call('ZRANGE', 'mm:queue', 0, limit - 1)
+for _, c in ipairs(candidates) do
+  if c ~= uid and not mine_excl[c] then
+    local tk = 'mm:ticket:' .. c
+    local f = redis.call('HMGET', tk, 'country', 'gender', 'want_country', 'want_gender', 'excluded')
+    if not f[1] then
+      redis.call('ZREM', 'mm:queue', c)  -- orphan entry
+    else
+      local pair = (uid < c) and ('recent:' .. uid .. ':' .. c) or ('recent:' .. c .. ':' .. uid)
+      local c_country, c_gender, c_wc, c_wg = val(f[1]), val(f[2]), val(f[3]), val(f[4])
+      local ok = (want_country == '' or want_country == c_country)
+        and (want_gender == '' or want_gender == c_gender)
+        and (c_wc == nil or c_wc == country) and (c_wg == nil or c_wg == gender)
+        and redis.call('EXISTS', pair) == 0
+      if ok then
+        for _, x in ipairs(cjson.decode(f[5])) do if x == uid then ok = false break end end
+      end
+      if ok then
+        if not have_topics then chosen = c break end
+        local ct = val(redis.call('HGET', tk, 'topics'))
+        if ct then for _, x in ipairs(ct) do if my_topics[x] then chosen = c break end end end
+        if chosen then break end
+        if not fallback then fallback = c end
+      end
+    end
+  end
+end
+chosen = chosen or fallback
+if chosen then
+  local tk = 'mm:ticket:' .. chosen
+  local other = redis.call('HGETALL', tk)
+  redis.call('ZREM', 'mm:queue', chosen, uid)
+  redis.call('DEL', tk, 'mm:ticket:' .. uid)
+  return other
+end
+local mine = 'mm:ticket:' .. uid
+redis.call('DEL', mine)
+redis.call('HSET', mine, unpack(ARGV, 10))
+redis.call('EXPIRE', mine, 600)
+redis.call('ZADD', 'mm:queue', score, uid)
+return false
+"""
+
+# ARGV: uid, expected sid (JSON-encoded) or '' for any. Returns 1 if the user was removed from the queue.
+_LEAVE_LUA = """
+local tk = 'mm:ticket:' .. ARGV[1]
+local sid = redis.call('HGET', tk, 'sid')
+if not sid then return 0 end
+if ARGV[2] ~= '' and sid ~= ARGV[2] then return 0 end
+redis.call('ZREM', 'mm:queue', ARGV[1])
+redis.call('DEL', tk)
+return 1
+"""
+_join_script = redis.register_script(_JOIN_LUA)
+_leave_script = redis.register_script(_LEAVE_LUA)
+
+
+async def _join_atomic(t: Ticket, priority: bool) -> Match | None:
+    score = time.time() - (PREMIUM_BONUS if (t.premium and priority) else 0)
+    flat: list[str] = []
+    for k, v in t.to_redis().items():
+        flat += [k, v]
+    res = await _join_script(args=[t.uid, score, settings.queue_scan_limit, t.country or "", t.gender or "",
+                                   t.want_country or "", t.want_gender or "", json.dumps(t.excluded),
+                                   json.dumps(t.topics), *flat])
+    if not res:
         return None
+    other = Ticket.from_redis(dict(zip(res[::2], res[1::2])))
+    return await _create_room(caller=t, callee=other)
 
 
 async def leave_queue(uid: str, sid: str | None = None) -> bool:
     """Remove a waiting user (only if the ticket belongs to `sid`, when given). True if removed."""
-    async with _lock():
-        h = await redis.hgetall(f"mm:ticket:{uid}")
-        if not h:
-            return False
-        if sid is not None and json.loads(h.get("sid", "null")) != sid:
-            return False
-        await redis.zrem("mm:queue", uid)
-        await redis.delete(f"mm:ticket:{uid}")
-        return True
+    return bool(await _leave_script(args=[uid, json.dumps(sid) if sid is not None else ""]))
 
 
 async def is_waiting(uid: str, sid: str) -> bool:
@@ -156,12 +207,19 @@ async def _create_room(caller: Ticket, callee: Ticket) -> Match:
         p.set(f"user_room:{caller.uid}", room_id, ex=ROOM_TTL)
         p.set(f"user_room:{callee.uid}", room_id, ex=ROOM_TTL)
         await p.execute()
+    m = Match(room_id, caller, callee, shared_interests(caller, callee),
+              shared_topics=[x for x in caller.topics if x in callee.topics])
+    m.matched_at = now
+    return m
+
+
+async def _record_room(m: Match) -> None:
+    """Persist the call for history/stats (outside the queue lock)."""
     async with SessionLocal() as db:
-        db.add(CallRoom(id=uuid.UUID(room_id), caller_id=uuid.UUID(caller.uid), callee_id=uuid.UUID(callee.uid),
-                        matched_at=now, caller_platform=caller.platform, callee_platform=callee.platform))
+        db.add(CallRoom(id=uuid.UUID(m.room_id), caller_id=uuid.UUID(m.caller.uid), callee_id=uuid.UUID(m.callee.uid),
+                        matched_at=m.matched_at, caller_platform=m.caller.platform, callee_platform=m.callee.platform))
         await db.commit()
-    log.info("matched room=%s caller=%s callee=%s", room_id, caller.uid, callee.uid)
-    return Match(room_id, caller, callee, shared_interests(caller, callee))
+    log.info("matched room=%s caller=%s callee=%s", m.room_id, m.caller.uid, m.callee.uid)
 
 
 @dataclass

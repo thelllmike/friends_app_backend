@@ -24,7 +24,17 @@ def test_plans_from_db():
     with client() as c:
         body = c.get("/premium/plans").json()
     assert [p["code"] for p in body["plans"]] == ["week", "month", "year"]
-    assert {f["id"] for f in body["features"]} == {"gender_filter", "priority_matching"}
+    assert {f["id"] for f in body["features"]} == {"gender_filter", "priority_matching", "nudity_protection"}
+    assert [p["price_cents"] for p in body["plans"]] == [100, 300, 900]
+
+
+def test_paypal_off_without_credentials():
+    # The test server has no PayPal secret: the web gets client_id=null and orders are refused cleanly.
+    with client() as c:
+        u = signup(c, profile={})
+        assert c.get("/premium/paypal/config").json()["client_id"] is None
+        r = c.post("/premium/paypal/order", json={"plan": "month"}, headers=u["headers"])
+        assert r.status_code == 503 and r.json()["error"]["code"] == "payment_unavailable"
 
 
 def test_verify_restore_and_conflicts():

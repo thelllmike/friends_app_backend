@@ -20,6 +20,9 @@
 		file_server
 	}
 
+	# The admin panel lives at admin.<domain>, behind Cloudflare Access.
+	redir /dashboard* https://admin.{$API_DOMAIN}/dashboard/ 302
+
 	# Web version of the Friends app (Expo web export, built with baseUrl /app) in ./webapp.
 	redir /app /app/ 308
 	handle_path /app/* {
@@ -59,6 +62,29 @@
 				}
 			}
 		}
+	}
+}
+
+# (Deploys recreate the caddy container when this file changes; see .github/workflows/deploy.yml.)
+# Admin dashboard + admin API, reached only through Cloudflare (DNS record proxied, Cloudflare Access login in
+# front). The API also checks Cloudflare's signed token, so hitting this server directly doesn't get in.
+# Cloudflare talks to us over HTTPS (SSL mode "Full"); people see Cloudflare's certificate, so an internal one is enough.
+admin.{$API_DOMAIN} {
+	tls internal
+	encode zstd gzip
+	redir / /dashboard/ 302
+	@admin path /dashboard /dashboard/* /admin/*
+	handle @admin {
+		reverse_proxy api:8000
+	}
+	handle {
+		respond 404
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		-Server
 	}
 }
 

@@ -11,9 +11,14 @@ x-api-env: &api-env
   MEDIA_BASE_URL: https://${API_DOMAIN}/media
   PUBLIC_BASE_URL: https://${API_DOMAIN}
   TURN_HOST: ${TURN_DOMAIN}
+  # Cloudflare Access for admin.<domain> (not secrets; .env can override)
+  CF_ACCESS_TEAM_DOMAIN: ${CF_ACCESS_TEAM_DOMAIN:-little-union-f73e.cloudflareaccess.com}
+  CF_ACCESS_AUD: ${CF_ACCESS_AUD:-bdd946d5c0e2ccb77c8a2cfec4eb5d78cfc495fac96db0c53671dd878777ea22}
 
 services:
   api:
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 }  # one per WebSocket/relay connection; default 1024 capped us at ~1.4k users
     build: .
     restart: unless-stopped
     env_file: .env
@@ -59,6 +64,8 @@ services:
     logging: *logging
 
   caddy:
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 }  # one per WebSocket/relay connection; default 1024 capped us at ~1.4k users
     image: caddy:2.8-alpine
     restart: unless-stopped
     ports:
@@ -79,6 +86,8 @@ services:
     logging: *logging
 
   coturn:
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 }  # one per WebSocket/relay connection; default 1024 capped us at ~1.4k users
     image: coturn/coturn:4.6
     restart: unless-stopped
     # Host networking: Docker can't efficiently publish the 49152-65535 relay range.

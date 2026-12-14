@@ -6,7 +6,7 @@ from sqlalchemy import text
 from app.core.db import engine
 from app.core.redis import redis
 from app.schemas.common import INTERESTS
-from app.services import app_settings, presence
+from app.services import app_settings, presence, topics
 
 router = APIRouter(tags=["meta"])
 
@@ -51,6 +51,12 @@ async def online_count() -> dict:
 @router.get("/meta/interests")
 async def interests() -> list[str]:
     return list(INTERESTS)
+
+
+@router.get("/meta/trending-topics")
+async def trending_topics() -> dict:
+    """Search keywords most people used in the last 24 hours, plus suggestions for when it's quiet."""
+    return await topics.trending()
 
 
 @router.get("/meta/countries")

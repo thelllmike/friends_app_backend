@@ -10,7 +10,7 @@ from app.core.errors import AppError
 from app.models.base import utcnow
 from app.models.billing import Plan, Subscription
 from app.models.user import User
-from app.services import stores
+from app.services import paypal, stores
 
 log = logging.getLogger("friends.billing")
 
@@ -77,6 +77,52 @@ async def verify(db: AsyncSession, user: User, platform: str, token: str, produc
             fake = stores.fake_mode_purchase("apple", token, fake_product, plan.duration_days)
         p = fake or await stores.verify_apple(token)
     return await apply_store_purchase(db, user, p, restore)
+
+
+async def paypal_order(db: AsyncSession, user: User, plan_code: str) -> str:
+    plan = (await db.execute(select(Plan).where(Plan.code == plan_code, Plan.active.is_(True)))).scalar_one_or_none()
+    if not plan:
+        raise AppError(404, "not_found", "Plan not found")
+    return await paypal.create_order(custom_id=f"{user.id}:{plan.code}", reference=plan.code, cents=plan.price_cents,
+                                     currency=plan.currency, description=f"Friends Premium, {plan.name}")
+
+
+async def apply_paypal(db: AsyncSession, user: User, order_id: str) -> Subscription:
+    """Capture a PayPal order and grant its plan's days. Safe to call twice for the same order."""
+    order = await paypal.capture_order(order_id)
+    try:
+        unit = order["purchase_units"][0]
+        capture = unit["payments"]["captures"][0]
+        owner, plan_code = unit["custom_id"].split(":", 1)
+    except (KeyError, IndexError, ValueError):
+        raise AppError(400, "payment_failed", "Unexpected PayPal response")
+    if owner != str(user.id):
+        raise AppError(403, "purchase_in_use", "This payment belongs to another account")
+    if order.get("status") != "COMPLETED" or capture.get("status") != "COMPLETED":
+        raise AppError(402, "payment_pending", "PayPal has not completed this payment yet")
+    plan = (await db.execute(select(Plan).where(Plan.code == plan_code))).scalar_one_or_none()
+    amount = capture.get("amount") or {}
+    if not plan or amount.get("value") != paypal.money(plan.price_cents) or amount.get("currency_code") != plan.currency:
+        log.error("paypal amount mismatch order=%s plan=%s amount=%s", order_id, plan_code, amount)
+        raise AppError(400, "payment_failed", "The payment amount does not match the plan")
+
+    external_id = capture["id"]
+    existing = (await db.execute(select(Subscription).where(Subscription.platform == "paypal",
+                                                            Subscription.external_id == external_id))).scalar_one_or_none()
+    if existing:
+        return existing
+    start = max(utcnow(), user.premium_until or utcnow())  # extend from the current expiry
+    sub = Subscription(user_id=user.id, plan_id=plan.id, platform="paypal", status="active", external_id=external_id,
+                       product_id=plan.code, started_at=utcnow(), expires_at=start + timedelta(days=plan.duration_days),
+                       auto_renew=False, raw={"order_id": order_id, "capture_id": external_id, "amount": amount,
+                                              "payer": (order.get("payer") or {}).get("payer_id")},
+                       updated_at=utcnow())
+    db.add(sub)
+    await db.flush()
+    await recompute_premium(db, user.id)
+    await db.commit()
+    log.info("paypal purchase applied user=%s plan=%s capture=%s until=%s", user.id, plan.code, external_id, sub.expires_at)
+    return sub
 
 
 async def grant_manual(db: AsyncSession, user: User, days: int, admin_id: uuid.UUID, plan_code: str | None) -> Subscription:

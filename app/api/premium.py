@@ -9,8 +9,10 @@ from app.core.errors import AppError
 from app.core.rate_limit import enforce
 from app.models.billing import Plan, Subscription
 from app.models.user import User
-from app.schemas.billing import FEATURES, PlanOut, PremiumStatus, RestoreIn, VerifyApple, VerifyGoogle
-from app.services import billing
+from app.core.config import settings
+from app.schemas.billing import (FEATURES, PayPalCaptureIn, PayPalOrderIn, PlanOut, PremiumStatus, RestoreIn,
+                                     VerifyApple, VerifyGoogle)
+from app.services import billing, paypal
 
 router = APIRouter(prefix="/premium", tags=["premium"])
 
@@ -67,4 +69,24 @@ async def restore(body: RestoreIn, user: User = Depends(get_current_user), db: A
             await db.rollback()
     if errors == len(items):
         raise AppError(400, "nothing_restored", "No valid purchases found")
+    return await _status(db, user)
+
+
+# ---- PayPal (web) ----------------------------------------------------------------------------------
+@router.get("/paypal/config")
+async def paypal_config() -> dict:
+    """Public settings for PayPal's JS buttons; client_id is null when PayPal is not set up."""
+    return {"client_id": settings.paypal_client_id if paypal.enabled() else None, "env": settings.paypal_env}
+
+
+@router.post("/paypal/order")
+async def paypal_order(body: PayPalOrderIn, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    await enforce(f"billing:{user.id}", 20, 3600)
+    return {"order_id": await billing.paypal_order(db, user, body.plan)}
+
+
+@router.post("/paypal/capture", response_model=PremiumStatus)
+async def paypal_capture(body: PayPalCaptureIn, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    await enforce(f"billing:{user.id}", 20, 3600)
+    await billing.apply_paypal(db, user, body.order_id)
     return await _status(db, user)

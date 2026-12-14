@@ -16,6 +16,10 @@ DEFAULTS: dict[str, Any] = {
     "priority_matching_enabled": True,
     "chat_enabled": True,
     "maintenance_mode": False,
+    # While on, everyone gets every Premium feature (gender filter, priority matching, nudity protection).
+    "all_features_free": True,
+    "suggested_topics": ["streaming", "music", "gaming", "movies", "anime", "chill", "language exchange", "travel"],
+    "hidden_topics": [],  # keywords never matched on or shown as trending
     "report_threshold": 3,  # distinct reporters ...
     "report_window_hours": 24,  # ... within this window -> auto temp ban
     "auto_ban_hours": 24,

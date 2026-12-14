@@ -4,11 +4,12 @@ import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
-from fastapi.responses import RedirectResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from app.api import admin, auth, me, meta, premium, safety, turn
+from app.core import cf_access
 from app.core.config import settings
 from app.core.errors import install_error_handlers
 from app.core.logging import setup_logging
@@ -60,6 +61,11 @@ async def dashboard_headers(request: Request, call_next):
     path = request.url.path
     if path.startswith("/dashboard") and "/." in path:   # never serve .git, .env, other dotfiles
         return Response(status_code=404)
+    # Admin pages and API only through Cloudflare Access (admin.<domain>); see app/core/cf_access.py.
+    if cf_access.enabled() and cf_access.protected(path) and request.method != "OPTIONS":
+        if not await cf_access.verify(request.headers.get("cf-access-jwt-assertion")):
+            return JSONResponse({"error": {"code": "forbidden", "message": "Open the admin panel at the admin address",
+                                           "details": None}}, status_code=403)
     response = await call_next(request)
     if path.startswith("/dashboard"):
         response.headers["Content-Security-Policy"] = DASHBOARD_CSP
@@ -74,3 +80,23 @@ if os.path.isdir(DASHBOARD_DIR):
         return RedirectResponse("/dashboard/")
 
     app.mount("/dashboard", StaticFiles(directory=DASHBOARD_DIR, html=True), name="dashboard")
+
+
+# ---- Public legal pages (linked from the apps and the Google sign-in consent screen) ---------------
+LEGAL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "legal")
+LEGAL_CSP = "default-src 'none'; style-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+_LEGAL = {"/privacy": ("privacy.html", "text/html; charset=utf-8"), "/terms": ("terms.html", "text/html; charset=utf-8"),
+          "/legal.css": ("legal.css", "text/css; charset=utf-8")}
+
+
+def _legal_page(name: str, media_type: str):
+    async def page() -> Response:
+        with open(os.path.join(LEGAL_DIR, name), "rb") as f:
+            body = f.read()
+        return Response(body, media_type=media_type,
+                        headers={"Content-Security-Policy": LEGAL_CSP, "Cache-Control": "public, max-age=3600"})
+    return page
+
+
+for _path, (_name, _type) in _LEGAL.items():
+    app.add_api_route(_path, _legal_page(_name, _type), methods=["GET", "HEAD"], include_in_schema=False)
