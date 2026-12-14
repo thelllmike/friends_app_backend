@@ -16,6 +16,10 @@ class Settings(BaseSettings):
     environment: str = "development"  # development | production
     log_level: str = "INFO"
     public_base_url: str = "http://localhost:8000"
+    # Cloudflare Access in front of admin.<domain> (empty = off). Team domain like friends.cloudflareaccess.com;
+    # AUD is the Access application's "Application Audience (AUD) Tag". Neither is a secret.
+    cf_access_team_domain: str = ""
+    cf_access_aud: str = ""
     cors_origins: CsvList = Field(default_factory=lambda: ["*"])
 
     # Storage

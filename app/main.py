@@ -4,11 +4,12 @@ import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
-from fastapi.responses import RedirectResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from app.api import admin, auth, me, meta, premium, safety, turn
+from app.core import cf_access
 from app.core.config import settings
 from app.core.errors import install_error_handlers
 from app.core.logging import setup_logging
@@ -60,6 +61,11 @@ async def dashboard_headers(request: Request, call_next):
     path = request.url.path
     if path.startswith("/dashboard") and "/." in path:   # never serve .git, .env, other dotfiles
         return Response(status_code=404)
+    # Admin pages and API only through Cloudflare Access (admin.<domain>); see app/core/cf_access.py.
+    if cf_access.enabled() and cf_access.protected(path) and request.method != "OPTIONS":
+        if not await cf_access.verify(request.headers.get("cf-access-jwt-assertion")):
+            return JSONResponse({"error": {"code": "forbidden", "message": "Open the admin panel at the admin address",
+                                           "details": None}}, status_code=403)
     response = await call_next(request)
     if path.startswith("/dashboard"):
         response.headers["Content-Security-Policy"] = DASHBOARD_CSP

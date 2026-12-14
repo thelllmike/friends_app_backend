@@ -11,6 +11,9 @@ x-api-env: &api-env
   MEDIA_BASE_URL: https://${API_DOMAIN}/media
   PUBLIC_BASE_URL: https://${API_DOMAIN}
   TURN_HOST: ${TURN_DOMAIN}
+  # Cloudflare Access for admin.<domain> (not secrets; .env can override)
+  CF_ACCESS_TEAM_DOMAIN: ${CF_ACCESS_TEAM_DOMAIN:-}
+  CF_ACCESS_AUD: ${CF_ACCESS_AUD:-}
 
 services:
   api:
