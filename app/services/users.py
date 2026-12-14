@@ -23,13 +23,19 @@ def identity_hash(provider: str, subject: str) -> str:
     return hashlib.sha256(f"{provider}:{subject}".encode()).hexdigest()
 
 
-def me_out(user: User) -> MeOut:
+async def me_out(user: User) -> MeOut:
+    """The signed-in user's own profile. While all_features_free is on, is_premium is true for everyone
+    (features_free tells the app why); /premium/status keeps reporting real purchases."""
+    from app.services import app_settings
+
+    free = bool(await app_settings.get("all_features_free"))
     return MeOut(
         id=user.id, display_name=user.display_name, age=user.age, country=user.country, gender=user.gender,
         interests=list(user.interests or []), photo_url=photo_url(user.photo_path), language=user.language,
         email=user.email, phone=user.phone, onboarding_step=user.onboarding_step,
         onboarding_completed=user.onboarding_completed, profile_complete=user.profile_complete,
-        is_premium=user.is_premium(), premium_until=user.premium_until, created_at=user.created_at,
+        is_premium=user.is_premium() or free, premium_until=user.premium_until, created_at=user.created_at,
+        features_free=free,
     )
 
 

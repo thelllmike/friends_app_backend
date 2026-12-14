@@ -14,7 +14,7 @@ import json
 import logging
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from app.core.config import settings
@@ -45,6 +45,7 @@ class Ticket:
     want_gender: str | None
     premium: bool
     excluded: list[str]
+    topics: list[str] = field(default_factory=list)  # search keywords; a shared one is matched first
 
     def to_redis(self) -> dict[str, str]:
         d = self.__dict__.copy()
@@ -86,6 +87,7 @@ class Match:
     callee: Ticket
     shared: list[str]
     matched_at: datetime | None = None
+    shared_topics: list[str] = field(default_factory=list)
 
 
 async def join_and_match(t: Ticket, priority: bool) -> Match | None:
@@ -97,14 +99,18 @@ async def join_and_match(t: Ticket, priority: bool) -> Match | None:
 
 
 # KEYS: none (keys are derived; single-node Redis). ARGV: uid, score, scan_limit, country, gender,
-# want_country, want_gender, excluded(json list), then the ticket's hash as field/value pairs.
-# Ticket hash values are JSON-encoded. Returns the claimed partner's ticket (flat field/value list), or
-# false after enqueuing the joiner.
+# want_country, want_gender, excluded(json list), topics(json list), then the ticket's hash as field/value
+# pairs. Ticket hash values are JSON-encoded. With topics, the first compatible candidate sharing one wins,
+# else the first compatible candidate (topics never make anyone wait). Returns the claimed partner's ticket
+# (flat field/value list), or false after enqueuing the joiner.
 _JOIN_LUA = """
 local uid, score, limit = ARGV[1], ARGV[2], tonumber(ARGV[3])
 local country, gender, want_country, want_gender = ARGV[4], ARGV[5], ARGV[6], ARGV[7]
 local mine_excl = {}
 for _, x in ipairs(cjson.decode(ARGV[8])) do mine_excl[x] = true end
+local my_topics, have_topics = {}, false
+for _, x in ipairs(cjson.decode(ARGV[9])) do my_topics[x] = true have_topics = true end
+local chosen, fallback = nil, nil
 local function val(v) if v == nil or v == false then return nil end local d = cjson.decode(v)
   if d == cjson.null then return nil end return d end
 local candidates = redis.call('ZRANGE', 'mm:queue', 0, limit - 1)
@@ -125,17 +131,26 @@ for _, c in ipairs(candidates) do
         for _, x in ipairs(cjson.decode(f[5])) do if x == uid then ok = false break end end
       end
       if ok then
-        local other = redis.call('HGETALL', tk)
-        redis.call('ZREM', 'mm:queue', c, uid)
-        redis.call('DEL', tk, 'mm:ticket:' .. uid)
-        return other
+        if not have_topics then chosen = c break end
+        local ct = val(redis.call('HGET', tk, 'topics'))
+        if ct then for _, x in ipairs(ct) do if my_topics[x] then chosen = c break end end end
+        if chosen then break end
+        if not fallback then fallback = c end
       end
     end
   end
 end
+chosen = chosen or fallback
+if chosen then
+  local tk = 'mm:ticket:' .. chosen
+  local other = redis.call('HGETALL', tk)
+  redis.call('ZREM', 'mm:queue', chosen, uid)
+  redis.call('DEL', tk, 'mm:ticket:' .. uid)
+  return other
+end
 local mine = 'mm:ticket:' .. uid
 redis.call('DEL', mine)
-redis.call('HSET', mine, unpack(ARGV, 9))
+redis.call('HSET', mine, unpack(ARGV, 10))
 redis.call('EXPIRE', mine, 600)
 redis.call('ZADD', 'mm:queue', score, uid)
 return false
@@ -161,7 +176,8 @@ async def _join_atomic(t: Ticket, priority: bool) -> Match | None:
     for k, v in t.to_redis().items():
         flat += [k, v]
     res = await _join_script(args=[t.uid, score, settings.queue_scan_limit, t.country or "", t.gender or "",
-                                   t.want_country or "", t.want_gender or "", json.dumps(t.excluded), *flat])
+                                   t.want_country or "", t.want_gender or "", json.dumps(t.excluded),
+                                   json.dumps(t.topics), *flat])
     if not res:
         return None
     other = Ticket.from_redis(dict(zip(res[::2], res[1::2])))
@@ -191,7 +207,8 @@ async def _create_room(caller: Ticket, callee: Ticket) -> Match:
         p.set(f"user_room:{caller.uid}", room_id, ex=ROOM_TTL)
         p.set(f"user_room:{callee.uid}", room_id, ex=ROOM_TTL)
         await p.execute()
-    m = Match(room_id, caller, callee, shared_interests(caller, callee))
+    m = Match(room_id, caller, callee, shared_interests(caller, callee),
+              shared_topics=[x for x in caller.topics if x in callee.topics])
     m.matched_at = now
     return m
 

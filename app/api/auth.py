@@ -26,7 +26,7 @@ async def _finish(db: AsyncSession, request: Request, ident: VerifiedIdentity, c
     pair = await tokens.issue_pair(db, user, user_agent=request.headers.get("user-agent"))
     await db.commit()
     await db.refresh(user)
-    return s.AuthOut(**pair, is_new_user=is_new, user=users.me_out(user))
+    return s.AuthOut(**pair, is_new_user=is_new, user=await users.me_out(user))
 
 
 @router.post("/google", response_model=s.AuthOut, dependencies=[Depends(_login_rate_limit)])

@@ -10,7 +10,7 @@ from app.core.db import SessionLocal
 from app.core.deps import user_from_access_token
 from app.core.errors import AppError
 from app.models.base import utcnow
-from app.services import presence
+from app.services import app_settings, presence
 from app.ws.manager import CLOSE_BANNED, CLOSE_IDLE, CLOSE_UNAUTHORIZED, manager
 from app.ws.session import Session
 
@@ -41,7 +41,7 @@ async def ws_endpoint(ws: WebSocket) -> None:
             user.last_active_at, user.last_platform = utcnow(), platform
             await db.commit()
             uid, country, user_public = str(user.id), user.country, {
-                "id": str(user.id), "display_name": user.display_name, "is_premium": user.is_premium()}
+                "id": str(user.id), "display_name": user.display_name, "is_premium": user.is_premium() or bool(await app_settings.get("all_features_free"))}
     except AppError as e:
         await ws.send_json({"type": "error", "code": e.code, "message": e.message})
         await ws.close(code=CLOSE_UNAUTHORIZED)
