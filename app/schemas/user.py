@@ -1,6 +1,7 @@
 """User/profile schemas."""
 import uuid
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -89,3 +90,17 @@ class BlockedUserOut(BaseModel):
     display_name: str | None
     photo_url: str | None
     blocked_at: datetime
+
+
+class PushTokenIn(BaseModel):
+    token: str = Field(min_length=10, max_length=255)
+    platform: Literal["android", "ios"]
+    online_alerts: bool = True
+
+
+class PushTokenOut(BaseModel):
+    online_alerts: bool
+
+
+class PushTokenDelete(BaseModel):
+    token: str = Field(min_length=10, max_length=255)

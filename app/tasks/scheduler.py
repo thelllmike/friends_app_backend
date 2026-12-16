@@ -12,7 +12,7 @@ from app.models.admin import OnlineSnapshot
 from app.models.base import utcnow
 from app.models.billing import Subscription
 from app.models.call import CallRoom
-from app.services import billing, presence, stores
+from app.services import billing, presence, push, stores
 
 log = logging.getLogger("friends.tasks")
 
@@ -73,6 +73,11 @@ async def delete_old_evidence() -> None:
         await moderation.delete_old_evidence(db)
 
 
+async def online_alerts() -> None:
+    async with SessionLocal() as db:
+        await push.send_online_alerts(db)
+
+
 JOBS: list[tuple[str, int, Callable[[], Awaitable[None]]]] = [
     ("online", 5, refresh_online),
     ("expire_premium", 60, expire_premium),
@@ -80,6 +85,7 @@ JOBS: list[tuple[str, int, Callable[[], Awaitable[None]]]] = [
     ("snapshot", 300, snapshot_online),
     ("stale_rooms", 3600, close_stale_rooms),
     ("old_evidence", 3600, delete_old_evidence),
+    ("online_alerts", 300, online_alerts),
 ]
 
 
