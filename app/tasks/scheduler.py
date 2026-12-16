@@ -66,12 +66,20 @@ async def close_stale_rooms() -> None:
         await db.commit()
 
 
+async def delete_old_evidence() -> None:
+    from app.services import moderation
+
+    async with SessionLocal() as db:
+        await moderation.delete_old_evidence(db)
+
+
 JOBS: list[tuple[str, int, Callable[[], Awaitable[None]]]] = [
     ("online", 5, refresh_online),
     ("expire_premium", 60, expire_premium),
     ("renewals", 600, recheck_renewals),
     ("snapshot", 300, snapshot_online),
     ("stale_rooms", 3600, close_stale_rooms),
+    ("old_evidence", 3600, delete_old_evidence),
 ]
 
 

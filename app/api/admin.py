@@ -2,7 +2,7 @@
 import uuid
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,7 +16,7 @@ from app.models.admin import AdminUser
 from app.models.base import utcnow
 from app.models.billing import Plan, Subscription
 from app.models.call import CallRoom
-from app.models.safety import Ban, Report
+from app.models.safety import Ban, Report, ReportEvidence
 from app.models.user import User
 from app.schemas import admin as s
 from app.schemas.user import photo_url
@@ -254,6 +254,8 @@ async def reports_queue(status: Literal["open", "dismissed", "actioned"] = "open
     users = {u.id: u for u in (await db.execute(select(User).where(User.id.in_(ids)))).scalars()} if ids else {}
     open_counts = dict((await db.execute(select(Report.reported_id, func.count()).where(
         Report.reported_id.in_(ids), Report.status == "open").group_by(Report.reported_id))).all()) if ids else {}
+    checks = dict((await db.execute(select(ReportEvidence.report_id, ReportEvidence.verdict).where(
+        ReportEvidence.report_id.in_([r.id for r in rows])))).all()) if rows else {}
 
     def brief(uid):
         u = users.get(uid)
@@ -263,7 +265,8 @@ async def reports_queue(status: Literal["open", "dismissed", "actioned"] = "open
     return {"total": total, "items": [
         {"id": str(r.id), "reason": r.reason, "details": r.details, "status": r.status, "created_at": r.created_at,
          "room_id": str(r.room_id) if r.room_id else None, "reporter": brief(r.reporter_id),
-         "reported": brief(r.reported_id), "reported_open_reports": open_counts.get(r.reported_id, 0)}
+         "reported": brief(r.reported_id), "reported_open_reports": open_counts.get(r.reported_id, 0),
+         "nudity_check": checks.get(r.id)}
         for r in rows]}
 
 
@@ -276,7 +279,10 @@ async def report_detail(report_id: uuid.UUID, db: AsyncSession = Depends(get_db)
     others = (await db.execute(select(Report).where(Report.reported_id == r.reported_id, Report.id != r.id)
                                .order_by(Report.created_at.desc()).limit(20))).scalars().all() if r.reported_id else []
     reported = await db.get(User, r.reported_id) if r.reported_id else None
+    ev = await db.get(ReportEvidence, r.id)
     return {"id": str(r.id), "reason": r.reason, "details": r.details, "status": r.status,
+            "evidence": {"verdict": ev.verdict, "score": ev.score, "labels": ev.labels,
+                         "created_at": ev.created_at} if ev else None,
             "created_at": r.created_at, "review_note": r.review_note, "reviewed_at": r.reviewed_at,
             "reported": _user_row(reported, (await db.execute(select(func.count()).select_from(Report).where(
                 Report.reported_id == reported.id))).scalar_one()) if reported else None,
@@ -286,6 +292,16 @@ async def report_detail(report_id: uuid.UUID, db: AsyncSession = Depends(get_db)
                      "callee_platform": room.callee_platform} if room else None,
             "other_reports": [{"id": str(o.id), "reason": o.reason, "status": o.status, "created_at": o.created_at}
                               for o in others]}
+
+
+@router.get("/reports/{report_id}/evidence", dependencies=[REPORTS])
+async def report_evidence(report_id: uuid.UUID, db: AsyncSession = Depends(get_db)) -> Response:
+    """The picture sent with a nudity report (JPEG). Never cached."""
+    ev = await db.get(ReportEvidence, report_id)
+    if not ev:
+        raise AppError(404, "not_found", "No picture for this report")
+    return Response(ev.image, media_type="image/jpeg",
+                    headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
 
 @router.post("/reports/{report_id}/review")
