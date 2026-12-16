@@ -20,7 +20,7 @@ from app.models.safety import Ban, Report, ReportEvidence
 from app.models.user import User
 from app.schemas import admin as s
 from app.schemas.user import photo_url
-from app.services import app_settings, billing, moderation, presence, stats
+from app.services import app_settings, billing, moderation, presence, push, stats
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 STATS = Depends(require_permission("stats:read"))
@@ -318,6 +318,29 @@ async def review_report(report_id: uuid.UUID, body: s.ReviewIn, admin: AdminUser
         if u:
             await moderation.ban(db, u, body.ban_hours, f"report {r.id}: {r.reason}", "admin", admin.id)
     return {"id": str(r.id), "status": r.status}
+
+
+# ---- notifications ----------------------------------------------------------------------------
+
+BROADCAST_GAP = 30 * 60  # seconds between admin broadcasts
+
+
+@router.get("/push", dependencies=[STATS])
+async def push_status(db: AsyncSession = Depends(get_db)) -> dict:
+    wait = await redis.ttl("push:broadcast")
+    return {"phones": await push.audience_size(db), "next_send_in": max(0, wait)}
+
+
+@router.post("/push/broadcast", dependencies=[SETTINGS])
+async def push_broadcast(body: s.PushBroadcast, db: AsyncSession = Depends(get_db)) -> dict:
+    title, text = body.title.strip(), body.body.strip()
+    if not title or not text:
+        raise AppError(422, "empty_message", "Write a title and a message")
+    if not await redis.set("push:broadcast", "1", nx=True, ex=BROADCAST_GAP):
+        wait = max(1, await redis.ttl("push:broadcast"))
+        raise AppError(429, "too_soon", f"You can send another notification in {(wait + 59) // 60} min")
+    sent, removed = await push.broadcast(db, title, text)
+    return {"sent": sent, "removed": removed}
 
 
 # ---- settings & plans ----------------------------------------------------------------------------

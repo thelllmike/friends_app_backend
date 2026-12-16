@@ -83,3 +83,42 @@ async def test_alerts_only_opted_in_offline_once_per_cooldown(monkeypatch):
 
     await presence.mark_offline(uuid.UUID(users[busy]["user"]["id"]))
     await reset_connections()
+
+
+async def test_admin_broadcast_reaches_opted_in_phones_and_is_rate_limited(monkeypatch):
+    from app.core.redis import redis
+    from tests.test_step6_admin import ROOT, admin_headers
+
+    on, off = token(), token()
+    with client() as c:
+        for tok, alerts in ((on, True), (off, False)):
+            u = signup(c, profile={})
+            c.put("/me/push", json={"token": tok, "platform": "android", "online_alerts": alerts}, headers=u["headers"])
+    await redis.delete("push:broadcast")
+    await reset_connections()
+
+    got: list[dict] = []
+
+    async def fake_send(messages):
+        got.extend(messages)
+        return [{"status": "ok"} for _ in messages]
+
+    monkeypatch.setattr(push, "send", fake_send)
+    async with SessionLocal() as db:
+        n = await push.audience_size(db)
+        sent, _ = await push.broadcast(db, "We're live", "Lots of people are on now")
+    await reset_connections()
+    to = {m["to"] for m in got}
+    assert on in to and off not in to and sent == len(got) and n >= 1
+    assert all(m["title"] == "We're live" for m in got)
+
+    with client() as c:
+        h = admin_headers(c, ROOT)
+        assert c.get("/admin/push", headers=h).json()["phones"] >= 1
+        assert c.post("/admin/push/broadcast", json={"title": "", "body": "x"}, headers=h).status_code == 422
+        await redis.set("push:broadcast", "1", ex=600)  # one was just sent
+        await reset_connections()
+        r = c.post("/admin/push/broadcast", json={"title": "Hi", "body": "Again"}, headers=h)
+        assert r.status_code == 429 and "min" in r.json()["error"]["message"]
+    await redis.delete("push:broadcast")
+    await reset_connections()

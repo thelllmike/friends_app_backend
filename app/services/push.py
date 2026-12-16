@@ -8,7 +8,7 @@ import time
 from datetime import timedelta
 
 import httpx
-from sqlalchemy import delete, or_, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.redis import redis
@@ -83,17 +83,19 @@ async def send_online_alerts(db: AsyncSession) -> int:
     now = utcnow()
     cutoff = now - timedelta(hours=float(s.get("online_alerts_hours_between") or 24))
     live = set(await redis.zrangebyscore("online:all", time.time() - presence.PRESENCE_TTL, "+inf"))
-    rows = (await db.execute(
-        select(PushToken).join(User, User.id == PushToken.user_id).where(
-            PushToken.online_alerts.is_(True),
-            or_(PushToken.last_alert_at.is_(None), PushToken.last_alert_at < cutoff),
-            User.permanently_banned.is_(False),
-            or_(User.banned_until.is_(None), User.banned_until < now),
-        ).limit(PER_RUN * 2))).scalars().all()
+    rows = (await db.execute(_audience().where(
+        or_(PushToken.last_alert_at.is_(None), PushToken.last_alert_at < cutoff)).limit(PER_RUN * 2))).scalars().all()
     rows = [r for r in rows if str(r.user_id) not in live][:PER_RUN]
     if not rows:
         return 0
-    tickets = await send([online_message(r.token, count) for r in rows])
+    sent, gone = await _deliver(db, rows, [online_message(r.token, count) for r in rows], now)
+    log.info("online alerts: %s online, sent %s, removed %s", count, sent, gone)
+    return sent
+
+
+async def _deliver(db: AsyncSession, rows: list[PushToken], messages: list[dict], now) -> tuple[int, int]:
+    """Send, stamp last_alert_at on delivered phones and forget uninstalled ones. Returns (sent, removed)."""
+    tickets = await send(messages)
     gone, sent = [], []
     for r, t in zip(rows, tickets):
         if t.get("status") == "ok":
@@ -105,6 +107,29 @@ async def send_online_alerts(db: AsyncSession) -> int:
     if gone:
         await db.execute(delete(PushToken).where(PushToken.token.in_(gone)))
     await db.commit()
-    log.info("online alerts: %s online, sent %s, removed %s", count, len(sent), len(gone))
-    return len(sent)
+    return len(sent), len(gone)
 
+
+def _audience():
+    now = utcnow()
+    return select(PushToken).join(User, User.id == PushToken.user_id).where(
+        PushToken.online_alerts.is_(True),
+        User.permanently_banned.is_(False),
+        or_(User.banned_until.is_(None), User.banned_until < now),
+    )
+
+
+async def audience_size(db: AsyncSession) -> int:
+    return int((await db.execute(select(func.count()).select_from(_audience().subquery()))).scalar_one())
+
+
+async def broadcast(db: AsyncSession, title: str, body: str) -> tuple[int, int]:
+    """An admin's own message to every phone that turned notifications on. Returns (sent, removed)."""
+    rows = list((await db.execute(_audience())).scalars().all())
+    if not rows:
+        return 0, 0
+    messages = [{"to": r.token, "title": title, "body": body, "sound": "default", "priority": "normal",
+                 "channelId": "online", "data": {"kind": "admin"}} for r in rows]
+    sent, gone = await _deliver(db, rows, messages, utcnow())
+    log.info("admin broadcast: sent %s, removed %s", sent, gone)
+    return sent, gone
