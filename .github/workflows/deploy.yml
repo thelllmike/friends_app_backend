@@ -1,21 +1,91 @@
-# Deploy the backend to the VPS on every push to auto-next.
-# The VPS keeps a git checkout in /opt/friends; this pulls it and rebuilds what changed.
+# Test the backend on every pull request into main and every push to main; deploy to the VPS when a
+# push to main passes the tests. The VPS keeps a git checkout in /opt/friends; this pulls it and rebuilds.
 # Database migrations run on API start (docker/entrypoint.sh: alembic upgrade head).
 #
 # Secrets: VPS_HOST, VPS_SSH_KEY (deploy-only key), VPS_KNOWN_HOSTS (pinned host key)
-name: Deploy backend
+name: Test and deploy backend
 
 on:
   push:
-    branches: [auto-next]
+    branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
-  group: deploy-vps
+  group: backend-${{ github.event_name == 'pull_request' && github.ref || 'deploy' }}
   cancel-in-progress: false
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: friends
+          POSTGRES_PASSWORD: friends
+          POSTGRES_DB: friends
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U friends" --health-interval 5s --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      # Test-only values (not secrets): a throwaway database on the runner.
+      ENVIRONMENT: development
+      DATABASE_URL: postgresql+asyncpg://friends:friends@127.0.0.1:5432/friends
+      REDIS_URL: redis://127.0.0.1:6379/0
+      JWT_SECRET: ci-only-jwt-secret-0123456789abcdefghijklmnop
+      TURN_SECRET: ci-only-turn-secret-0123456789abcdef
+      OTP_DEV_ECHO: "true"
+      BILLING_FAKE_MODE: "true"
+      MEDIA_DIR: ./media
+      MEDIA_BASE_URL: http://127.0.0.1:8000/media
+      SEARCH_TIMEOUT_SECONDS: "5"
+      GOOGLE_CLIENT_IDS: dev-google-client.apps.googleusercontent.com
+      APPLE_AUDIENCES: com.example.friends
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true # the dashboard is served by the API
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+
+      - run: pip install -r requirements-dev.txt
+
+      - name: Database and test admins
+        run: |
+          alembic upgrade head
+          python -m app.cli create-admin root@friends.test    'super-secret-pass-1' superadmin
+          python -m app.cli create-admin mod@friends.test     'moderator-pass-123'  moderator
+          python -m app.cli create-admin analyst@friends.test 'analyst-pass-1234'   analyst
+
+      - name: Start the API
+        run: |
+          mkdir -p media
+          nohup uvicorn app.main:app --host 127.0.0.1 --port 8000 > api.log 2>&1 &
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8000/health && exit 0; sleep 1; done
+          cat api.log; exit 1
+
+      - name: Tests
+        run: pytest -q
+
+      - name: API log (on failure)
+        if: failure()
+        run: tail -n 200 api.log
+
   deploy:
+    needs: test
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -34,10 +104,11 @@ jobs:
           ssh -o StrictHostKeyChecking=yes root@"$HOST" "SHA=$SHA bash -s" <<'EOF'
           set -euo pipefail
           cd /opt/friends
-          git fetch --quiet origin auto-next
-          git checkout --quiet auto-next
           OLD=$(git rev-parse HEAD)
-          git merge --ff-only --quiet origin/auto-next
+          git fetch --quiet origin main
+          git checkout --quiet main 2>/dev/null || git checkout --quiet -b main origin/main
+          git merge --ff-only --quiet origin/main
+          git submodule update --init --recursive --quiet
           echo "now at $(git log --oneline -1)"
           docker compose up -d --build --remove-orphans
           # Caddy reads its bind-mounted Caddyfile only when the container starts: recreate it when the file changed.

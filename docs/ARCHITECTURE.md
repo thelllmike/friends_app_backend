@@ -170,14 +170,16 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-  DEV["Developer"] -- "git push auto-next" --> GH["GitHub"]
-  GH --> BA["Backend repo: deploy.yml"]
-  GH --> MA["App repo: deploy-web.yml"]
-  BA -- SSH --> VPS1["VPS: git pull, docker compose build + up<br/>(database migrations run on start;<br/>Caddy restarted if its config changed)"]
-  MA --> BUILD["Build the website (Expo export)"] -- rsync --> VPS2["VPS: /opt/friends/webapp<br/>served at friendstv.tech/app"]
-  OTHER["Other branches"] -. "no deploy" .-> GH
+  DEV["Developer"] -- "pull request into main" --> PR["GitHub checks<br/>backend: all tests on a fresh database<br/>app: typecheck + lint"]
+  PR -- "merge (or push to main)" --> MAIN["main"]
+  MAIN --> BT["Backend: tests again"] -- pass --> BD["SSH to the VPS: git pull main,<br/>docker compose build + up<br/>(migrations run on start,<br/>Caddy restarted if its config changed)"]
+  MAIN --> MT["App: typecheck + lint"] -- pass --> MW["Build the website (Expo export)<br/>rsync to /opt/friends/webapp<br/>= friendstv.tech/app"]
+  BT -- fail --> STOP["Nothing deploys:<br/>the live site keeps the last good version"]
   EAS["EAS build"] --> STORES["App Store / Google Play<br/>(phone apps are released separately)"]
 ```
+
+The dashboard (admin panel) is a submodule of the backend: it goes live with the backend deploy, at the
+dashboard commit the backend points to.
 
 ## 9. The app's code
 
