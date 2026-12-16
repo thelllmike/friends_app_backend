@@ -1,17 +1,19 @@
 """Reports, blocks and bans."""
+import base64
+import binascii
 import logging
 import uuid
 from datetime import timedelta
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import AppError
 from app.models.base import utcnow
 from app.models.call import CallRoom
-from app.models.safety import Ban, Block, Report
+from app.models.safety import Ban, Block, Report, ReportEvidence
 from app.models.user import User
-from app.services import app_settings, blocks
+from app.services import app_settings, blocks, nudity
 
 log = logging.getLogger("friends.moderation")
 
@@ -75,6 +77,67 @@ async def maybe_auto_ban(db: AsyncSession, user_id: uuid.UUID) -> bool:
         return False
     await ban(db, user, hours=int(cfg["auto_ban_hours"]), reason=f"auto: {distinct} reports", source="auto")
     return True
+
+
+NUDITY_BAN_REASON = "nudity check"
+EVIDENCE_LATE_MINUTES = 10  # a picture is accepted while the call is on or up to this long after it ended
+FALSE_FLAGS_PER_WEEK = 3  # reporters whose pictures were clean this often no longer trigger automatic bans
+
+
+async def check_nudity_evidence(db: AsyncSession, reporter: User, report: Report, snapshot: str) -> str | None:
+    """Check the picture sent with a nudity report; ban the reported user if the model is confident.
+
+    Returns the verdict, or None when the picture was not used."""
+    cfg = await app_settings.get_all(db)
+    if not cfg["nudity_check_enabled"] or not report.reported_id or not report.room_id:
+        return None
+    if await db.get(ReportEvidence, report.id):
+        return None  # repeated report of the same call
+    room = await db.get(CallRoom, report.room_id)
+    if room:
+        await db.refresh(room)  # the call may have just been ended (and its times saved) by another session
+    # Only calls that really showed video, reported during the call or just after it.
+    if not room or room.connected_at is None or (
+            room.ended_at and room.ended_at < utcnow() - timedelta(minutes=EVIDENCE_LATE_MINUTES)):
+        return None
+    try:
+        raw = base64.b64decode(snapshot.split(",", 1)[1] if snapshot.startswith("data:") else snapshot, validate=True)
+        jpeg = nudity.prepare(raw)
+    except (binascii.Error, ValueError, nudity.BadImage):
+        log.info("report %s: unusable picture", report.id)
+        return None
+
+    verdict, score, labels = await nudity.check(jpeg, int(cfg["nudity_ban_confidence"]) / 100)
+    db.add(ReportEvidence(report_id=report.id, image=jpeg, verdict=verdict, score=score, labels=labels))
+    await db.commit()
+    log.info("report %s nudity check verdict=%s score=%.2f", report.id, verdict, score)
+    if verdict != "nudity":
+        return verdict
+
+    # Someone whose reports keep turning out clean could be sending fake pictures: leave theirs to admins.
+    false_flags = (await db.execute(select(func.count()).select_from(ReportEvidence).join(
+        Report, Report.id == ReportEvidence.report_id).where(
+        Report.reporter_id == reporter.id, ReportEvidence.verdict == "clean",
+        ReportEvidence.created_at >= utcnow() - timedelta(days=7)))).scalar_one()
+    user = await db.get(User, report.reported_id)
+    if false_flags >= FALSE_FLAGS_PER_WEEK or not user or user.is_banned():
+        return verdict
+    before = (await db.execute(select(func.count()).select_from(Ban).where(
+        Ban.user_id == user.id, Ban.reason.like(f"{NUDITY_BAN_REASON}%")))).scalar_one()
+    days = int(cfg["nudity_ban_days"]) * (1 if before == 0 else 3 if before == 1 else 10)
+    report.status, report.reviewed_at = "actioned", utcnow()
+    report.review_note = f"Automatic: nudity check {round(score * 100)}%, banned {days} days"
+    await ban(db, user, hours=days * 24, reason=f"{NUDITY_BAN_REASON} {round(score * 100)}% (report {report.id})",
+              source="auto")
+    return verdict
+
+
+async def delete_old_evidence(db: AsyncSession) -> int:
+    cfg = await app_settings.get_all(db)
+    cutoff = utcnow() - timedelta(days=int(cfg["evidence_keep_days"]))
+    res = await db.execute(delete(ReportEvidence).where(ReportEvidence.created_at < cutoff))
+    await db.commit()
+    return res.rowcount or 0
 
 
 async def ban(db: AsyncSession, user: User, hours: int | None, reason: str, source: str,

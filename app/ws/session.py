@@ -11,6 +11,7 @@ Client -> server                     Server -> client
 filters: {country, gender, topics}; topics are search keywords (see services/topics.py).
 """
 import asyncio
+import dataclasses
 import logging
 import time
 import uuid
@@ -122,16 +123,20 @@ class Session:
         topics = await topics_svc.clean((raw_filters or {}).get("topics"))
         ticket = mm.Ticket(**ticket_base, want_country=want_country, want_gender=want_gender, topics=topics)
         await topics_svc.record(self.uid, topics)
-        await self.send({"type": "searching", "filters": {"country": want_country or "Anywhere",
-                                                          "gender": want_gender or "Anywhere"},
-                         "topics": topics,
-                         "filters_ignored": ignored, "premium": premium,
-                         "timeout_seconds": settings.search_timeout_seconds})
+        await self._send_searching(ticket, ignored)
         match = await mm.join_and_match(ticket, priority=bool(flags["priority_matching_enabled"]))
         if match:
             await notify_match(match)
         else:
-            self.search_task = asyncio.create_task(self._search_timeout())
+            # A country is a preference: if no one from there turns up soon, match with anyone online.
+            fallback = int(flags["country_fallback_seconds"]) if want_country else 0
+            self.search_task = asyncio.create_task(self._search_timeout(ticket, ignored, fallback))
+
+    async def _send_searching(self, t: mm.Ticket, ignored: bool, country_relaxed: bool = False) -> None:
+        await self.send({"type": "searching", "filters": {"country": t.want_country or "Anywhere",
+                                                          "gender": t.want_gender or "Anywhere"},
+                         "topics": t.topics, "filters_ignored": ignored, "premium": t.premium,
+                         "country_relaxed": country_relaxed, "timeout_seconds": settings.search_timeout_seconds})
 
     @staticmethod
     def _resolve_filters(f: dict[str, Any] | None, premium: bool, flags: dict) -> tuple[str | None, str | None, bool]:
@@ -154,9 +159,23 @@ class Session:
             gender, ignored = None, True
         return country, gender, ignored
 
-    async def _search_timeout(self) -> None:
+    async def _search_timeout(self, ticket: mm.Ticket, ignored: bool, country_fallback: int = 0) -> None:
         try:
-            await asyncio.sleep(settings.search_timeout_seconds)
+            waited = 0
+            if 0 < country_fallback < settings.search_timeout_seconds:
+                await asyncio.sleep(country_fallback)
+                waited = country_fallback
+                # Leaving is atomic: if it fails, someone already matched us, so there's nothing to do.
+                if not await mm.leave_queue(self.uid, self.sid):
+                    return
+                relaxed = dataclasses.replace(ticket, want_country=None)
+                await self._send_searching(relaxed, ignored, country_relaxed=True)
+                flags = await app_settings.get_all()
+                match = await mm.join_and_match(relaxed, priority=bool(flags["priority_matching_enabled"]))
+                if match:
+                    await notify_match(match)
+                    return
+            await asyncio.sleep(settings.search_timeout_seconds - waited)
             if await mm.leave_queue(self.uid, self.sid):
                 await self.send({"type": "no_users_found",
                                  "message": "No one is available right now. Try again or widen your filters."})

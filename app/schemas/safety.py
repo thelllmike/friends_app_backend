@@ -13,6 +13,8 @@ class ReportIn(BaseModel):
     reason: ReportReason
     details: str | None = Field(default=None, max_length=1000)
     block: bool = False  # also block the user ("Report and block")
+    # Nudity reports: one still picture of the reported person's video (base64 JPEG/PNG, data: URL allowed).
+    snapshot: str | None = Field(default=None, max_length=900_000)
 
 
 class ReportOut(BaseModel):

@@ -37,6 +37,8 @@ async def report(body: ReportIn, user: User = Depends(get_current_user), db: Asy
     r = await moderation.create_report(db, user, body.room_id, body.reason, body.details)
     if body.block and r.reported_id:
         await moderation.block(db, user, r.reported_id, body.room_id)
+    if body.snapshot and body.reason == "nudity_or_sexual":
+        await moderation.check_nudity_evidence(db, user, r, body.snapshot)
     return ReportOut(id=r.id, room_id=r.room_id, reason=r.reason, created_at=r.created_at,
                      call_ended=ended, blocked=body.block)
 

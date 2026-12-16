@@ -2,7 +2,17 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Index, String, Text, UniqueConstraint
+from sqlalchemy import (
+    JSON,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    LargeBinary,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -36,6 +46,20 @@ class Report(TimestampMixin, Base):
     reviewed_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("admin_users.id", ondelete="SET NULL"))
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     review_note: Mapped[str | None] = mapped_column(Text)
+
+
+class ReportEvidence(TimestampMixin, Base):
+    """One still picture sent with a nudity report, and what the nudity check found in it.
+
+    Kept in the database (not the public media folder) and deleted after `evidence_keep_days`."""
+
+    __tablename__ = "report_evidence"
+
+    report_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("reports.id", ondelete="CASCADE"), primary_key=True)
+    image: Mapped[bytes] = mapped_column(LargeBinary)  # re-encoded JPEG, no metadata
+    verdict: Mapped[str] = mapped_column(String(12))  # nudity | unsure | clean | error
+    score: Mapped[float] = mapped_column(Float, default=0.0)
+    labels: Mapped[list] = mapped_column(JSON, default=list)  # [{"class": ..., "score": ...}]
 
 
 class Ban(TimestampMixin, Base):
