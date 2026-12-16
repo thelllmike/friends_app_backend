@@ -19,6 +19,21 @@ Repositories:
      └──STUN/TURN (UDP/TCP 3478, TLS 5349)──► coturn  (relay ports 49152-65535/udp)
 ```
 
+## Architecture
+
+**Diagrams of every part (sign-in, matchmaking, calls, reports and the nudity check, admin login,
+payments, deploys, app code): [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).**
+
+```mermaid
+flowchart LR
+  A["📱 Apps + 💻 website"] -- "HTTPS / WSS" --> C["Caddy"] --> API["FastAPI<br/>REST + WebSocket"]
+  API --> PG[("PostgreSQL")]
+  API --> R[("Redis")]
+  API --> N["NudeNet<br/>report check"]
+  A <-.->|"video peer-to-peer (WebRTC)"| T["coturn TURN<br/>(fallback relay)"]
+  ADM["🛡️ Admins"] --> CF["Cloudflare Access"] --> C
+```
+
 ## Project layout
 
 ```
