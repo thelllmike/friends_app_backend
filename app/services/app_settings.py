@@ -26,6 +26,10 @@ DEFAULTS: dict[str, Any] = {
     "recent_match_minutes": 10,  # don't rematch the same pair within N minutes
     "country_fallback_seconds": 8,  # with a country filter, match anyone after this long (0 = country only)
     # Nudity reports carry one still picture; NudeNet checks it on our server.
+    # Push "lots of people are online" to phones that opted in (not to anyone using the app right now).
+    "online_alerts_enabled": True,
+    "online_alerts_min_people": 20,  # send when at least this many people are online
+    "online_alerts_hours_between": 24,  # at most one alert per phone in this many hours
     "nudity_check_enabled": True,
     "nudity_ban_confidence": 60,  # % model confidence that bans automatically (lower scores go to admins)
     "nudity_ban_days": 3,  # 1st offence; 2nd = 3x, later = 10x

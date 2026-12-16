@@ -12,8 +12,8 @@ from app.core.db import get_db
 from app.core.deps import get_current_user, get_current_user_allow_banned
 from app.core.errors import AppError
 from app.models.user import User
-from app.schemas.user import MeOut, OnboardingStep, ProfileUpdate
-from app.services import app_settings, users
+from app.schemas.user import MeOut, OnboardingStep, ProfileUpdate, PushTokenDelete, PushTokenIn, PushTokenOut
+from app.services import app_settings, push, users
 
 router = APIRouter(prefix="/me", tags=["me"])
 PHOTO_MAX_SIDE = 768
@@ -97,3 +97,20 @@ async def delete_account(user: User = Depends(get_current_user_allow_banned), db
 
     await manager.force_disconnect(user.id, "account_deleted")
     await users.hard_delete(db, user)
+
+
+@router.put("/push", response_model=PushTokenOut)
+async def save_push_token(body: PushTokenIn, user: User = Depends(get_current_user),
+                          db: AsyncSession = Depends(get_db)) -> PushTokenOut:
+    """The phone's push token and its "people are online" switch (sent again whenever either changes)."""
+    if not push.valid_token(body.token):
+        raise AppError(422, "bad_push_token", "That isn't a push token")
+    row = await push.register(db, user, body.token, body.platform, body.online_alerts)
+    return PushTokenOut(online_alerts=row.online_alerts)
+
+
+@router.post("/push/remove", status_code=204)
+async def remove_push_token(body: PushTokenDelete, user: User = Depends(get_current_user_allow_banned),
+                            db: AsyncSession = Depends(get_db)):
+    """Signing out on this phone: stop sending it notifications."""
+    await push.unregister(db, user, body.token)

@@ -47,3 +47,8 @@ class PlanUpdate(BaseModel):
     badge: str | None = None
     active: bool | None = None
     sort_order: int | None = None
+
+
+class PushBroadcast(BaseModel):
+    title: str = Field(min_length=1, max_length=60)
+    body: str = Field(min_length=1, max_length=180)
