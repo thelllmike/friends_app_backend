@@ -1,4 +1,6 @@
-"""Admin CLI.  python -m app.cli create-admin <email> <password> [role]"""
+"""Admin CLI.
+  python -m app.cli create-admin <email> <password> [role]
+  python -m app.cli vapid-keys      prints VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY lines for .env (web push)"""
 import asyncio
 import sys
 
@@ -25,7 +27,27 @@ async def create_admin(email: str, password: str, role: str = "superadmin") -> N
         await db.commit()
 
 
+def vapid_keys() -> None:
+    """A new key pair for web push. Append to .env: python -m app.cli vapid-keys >> .env"""
+    import base64
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    def b64(b: bytes) -> str:
+        return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    public = key.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+    print("\n# Web push (notifications in browsers and the installed web app)")
+    print(f"VAPID_PUBLIC_KEY={b64(public)}")
+    print(f"VAPID_PRIVATE_KEY={b64(key.private_numbers().private_value.to_bytes(32, 'big'))}")
+
+
 if __name__ == "__main__":
-    if len(sys.argv) < 4 or sys.argv[1] != "create-admin":
+    if len(sys.argv) == 2 and sys.argv[1] == "vapid-keys":
+        vapid_keys()
+    elif len(sys.argv) >= 4 and sys.argv[1] == "create-admin":
+        asyncio.run(create_admin(*sys.argv[2:5]))
+    else:
         sys.exit(__doc__)
-    asyncio.run(create_admin(*sys.argv[2:5]))

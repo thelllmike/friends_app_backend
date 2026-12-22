@@ -99,11 +99,18 @@ async def delete_account(user: User = Depends(get_current_user_allow_banned), db
     await users.hard_delete(db, user)
 
 
-@router.put("/push", response_model=PushTokenOut)
+@router.put("/push", response_model=PushTokenOut, response_model_exclude_none=True)
 async def save_push_token(body: PushTokenIn, user: User = Depends(get_current_user),
                           db: AsyncSession = Depends(get_db)) -> PushTokenOut:
-    """The phone's push token and its "people are online" switch (sent again whenever either changes)."""
-    if not push.valid_token(body.token):
+    """The phone's push token (or the browser's web push subscription) and its "people are online" switch
+    (sent again whenever either changes)."""
+    if body.platform == "web":
+        if body.subscription is None or not push.valid_web_endpoint(body.subscription.endpoint):
+            raise AppError(422, "bad_push_token", "That isn't a web push subscription")
+        sub = body.subscription.model_dump()
+        row = await push.register(db, user, push.web_token(sub["endpoint"]), "web", body.online_alerts, sub)
+        return PushTokenOut(online_alerts=row.online_alerts, token=row.token)
+    if not body.token or not push.valid_token(body.token):
         raise AppError(422, "bad_push_token", "That isn't a push token")
     row = await push.register(db, user, body.token, body.platform, body.online_alerts)
     return PushTokenOut(online_alerts=row.online_alerts)

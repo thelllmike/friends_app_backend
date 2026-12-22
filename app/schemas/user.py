@@ -92,14 +92,26 @@ class BlockedUserOut(BaseModel):
     blocked_at: datetime
 
 
+class WebPushKeys(BaseModel):
+    p256dh: str = Field(min_length=20, max_length=200)
+    auth: str = Field(min_length=8, max_length=100)
+
+
+class WebPushSubscription(BaseModel):
+    endpoint: str = Field(max_length=1000, pattern=r"^https://\S+$")
+    keys: WebPushKeys
+
+
 class PushTokenIn(BaseModel):
-    token: str = Field(min_length=10, max_length=255)
-    platform: Literal["android", "ios"]
+    token: str | None = Field(default=None, min_length=10, max_length=255)  # phones: the Expo push token
+    platform: Literal["android", "ios", "web"]
     online_alerts: bool = True
+    subscription: WebPushSubscription | None = None  # browsers: PushSubscription.toJSON()
 
 
 class PushTokenOut(BaseModel):
     online_alerts: bool
+    token: str | None = None  # browsers: the id to remove it with on sign-out
 
 
 class PushTokenDelete(BaseModel):
