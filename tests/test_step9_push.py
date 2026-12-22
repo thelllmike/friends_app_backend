@@ -1,6 +1,9 @@
 """Step 9: phones register for push; "people are online" alerts go to opted-in phones that aren't in the
 app, at most once per cooldown, and uninstalled phones are forgotten."""
+import json
 import uuid
+
+from sqlalchemy import select
 
 from app.core.db import SessionLocal
 from app.models.push import PushToken
@@ -122,3 +125,54 @@ async def test_admin_broadcast_reaches_opted_in_phones_and_is_rate_limited(monke
         assert r.status_code == 429 and "min" in r.json()["error"]["message"]
     await redis.delete("push:broadcast")
     await reset_connections()
+
+
+def web_sub(host: str = "fcm.googleapis.com") -> dict:
+    return {"endpoint": f"https://{host}/fcm/send/{uuid.uuid4().hex}",
+            "keys": {"p256dh": "B" + "x" * 86, "auth": "a" * 22}}
+
+
+def test_browser_saves_web_push_subscription():
+    with client() as c:
+        u = signup(c, profile={})
+        assert c.get("/push/web-key").status_code == 200  # {"key": null} until VAPID keys are set
+        r = c.put("/me/push", json={"platform": "web", "subscription": web_sub(), "online_alerts": True}, headers=u["headers"])
+        assert r.status_code == 200, r.text
+        tok = r.json()["token"]
+        assert tok.startswith("web:") and r.json()["online_alerts"] is True
+        # Only real push services: the server would POST to this address.
+        for bad in (web_sub("169.254.169.254"), web_sub("evil.example.com"), {**web_sub(), "endpoint": "http://fcm.googleapis.com/x"}):
+            assert c.put("/me/push", json={"platform": "web", "subscription": bad}, headers=u["headers"]).status_code == 422
+        assert c.put("/me/push", json={"platform": "web"}, headers=u["headers"]).status_code == 422
+        assert c.post("/me/push/remove", json={"token": tok}, headers=u["headers"]).status_code == 204
+
+
+async def test_broadcast_reaches_browsers_and_forgets_expired_ones(monkeypatch):
+    subs = {"live": web_sub(), "gone": web_sub("updates.push.services.mozilla.com")}
+    with client() as c:
+        u = signup(c, profile={})
+        toks = {k: c.put("/me/push", json={"platform": "web", "subscription": s}, headers=u["headers"]).json()["token"]
+                for k, s in subs.items()}
+    await reset_connections()
+
+    monkeypatch.setattr(push.settings, "vapid_public_key", "pub")
+    monkeypatch.setattr(push.settings, "vapid_private_key", "priv")
+    got: list[tuple[str, dict]] = []
+
+    def fake_web_one(sub, payload):
+        got.append((sub["endpoint"], json.loads(payload)))
+        return ({"status": "error", "details": {"error": "DeviceNotRegistered"}} if sub["endpoint"] == subs["gone"]["endpoint"]
+                else {"status": "ok"})
+
+    async def fake_send(messages):
+        return [{"status": "ok"} for _ in messages]
+
+    monkeypatch.setattr(push, "_web_one", fake_web_one)
+    monkeypatch.setattr(push, "send", fake_send)
+    async with SessionLocal() as db:
+        await push.broadcast(db, "Hello web", "Browsers too")
+        left = {r.token for r in (await db.execute(select(PushToken).where(PushToken.token.in_(toks.values())))).scalars()}
+    await reset_connections()
+    sent = {e: p for e, p in got}
+    assert sent[subs["live"]["endpoint"]]["title"] == "Hello web" and sent[subs["live"]["endpoint"]]["body"] == "Browsers too"
+    assert toks["live"] in left and toks["gone"] not in left

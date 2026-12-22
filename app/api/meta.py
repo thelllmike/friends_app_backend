@@ -3,10 +3,11 @@ import pycountry
 from fastapi import APIRouter
 from sqlalchemy import text
 
+from app.core.config import settings
 from app.core.db import engine
 from app.core.redis import redis
 from app.schemas.common import INTERESTS
-from app.services import app_settings, presence, topics
+from app.services import app_settings, presence, push, topics
 
 router = APIRouter(tags=["meta"])
 
@@ -26,6 +27,12 @@ SAFETY_TIPS = [
     {"id": "meet", "title": "Be careful meeting in person",
      "body": "If you decide to meet someone, choose a public place and tell a friend."},
 ]
+
+
+@router.get("/push/web-key")
+async def web_push_key() -> dict:
+    """The server's public VAPID key, for the browser to subscribe to notifications (null = web push is off)."""
+    return {"key": settings.vapid_public_key if push.web_enabled() else None}
 
 
 @router.api_route("/health", methods=["GET", "HEAD"])

@@ -14,3 +14,4 @@ pillow==11.1.0
 argon2-cffi==23.1.0
 pycountry==24.6.1
 nudenet==3.4.2
+pywebpush==2.5.0

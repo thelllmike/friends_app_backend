@@ -63,6 +63,12 @@ class Settings(BaseSettings):
     # with Apple (developer.apple.com > Certificates, IDs & Profiles > Services > Sign in with Apple for Email).
     email_include_apple_relay: bool = False
 
+    # Web push (notifications in browsers and the installed web app). Make the keys on the server with:
+    #   docker compose exec -T api python -m app.cli vapid-keys >> .env && docker compose up -d
+    vapid_public_key: str = ""
+    vapid_private_key: str = ""
+    vapid_subject: str = ""  # mailto: or https: contact for push services; default: PUBLIC_BASE_URL
+
     # TURN (coturn use-auth-secret)
     turn_secret: str = "change-me-turn"
     turn_host: str = "turn.example.com"

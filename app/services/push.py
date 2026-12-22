@@ -1,16 +1,24 @@
-"""Push notifications through Expo's push service (it delivers to Apple and Google for us).
+"""Push notifications: phones through Expo's push service (it delivers to Apple and Google for us), browsers
+and the installed web app through web push (VAPID; keys in config).
 
 The only push the app sends today: "lots of people are online", to phones that turned it on, at most
 once per `online_alerts_hours_between` hours each, and never to someone who is using the app right now.
 """
+import asyncio
+import hashlib
+import json
 import logging
 import time
 from datetime import timedelta
+from email.utils import parseaddr
+from urllib.parse import urlsplit
 
 import httpx
+from pywebpush import WebPushException, webpush
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.redis import redis
 from app.models.base import utcnow
 from app.models.push import PushToken
@@ -28,13 +36,34 @@ def valid_token(token: str) -> bool:
     return token.startswith(("ExponentPushToken[", "ExpoPushToken[")) and token.endswith("]") and len(token) <= 255
 
 
-async def register(db: AsyncSession, user: User, token: str, platform: str, online_alerts: bool) -> PushToken:
+def web_token(endpoint: str) -> str:
+    return "web:" + hashlib.sha256(endpoint.encode()).hexdigest()[:40]
+
+
+# Only the browsers' own push services: the server POSTs to this address, so never an arbitrary host.
+WEB_PUSH_HOSTS = ("fcm.googleapis.com", "updates.push.services.mozilla.com", ".push.apple.com",
+                  ".notify.windows.com", "push.services.mozilla.com")
+
+
+def valid_web_endpoint(endpoint: str) -> bool:
+    host = urlsplit(endpoint).hostname or ""
+    return endpoint.startswith("https://") and any(host == h.lstrip(".") or host.endswith(h) for h in WEB_PUSH_HOSTS)
+
+
+def web_enabled() -> bool:
+    return bool(settings.vapid_public_key and settings.vapid_private_key)
+
+
+async def register(db: AsyncSession, user: User, token: str, platform: str, online_alerts: bool,
+                   web_sub: dict | None = None) -> PushToken:
     row = await db.get(PushToken, token)
     if row is None:
-        row = PushToken(token=token, user_id=user.id, platform=platform, online_alerts=online_alerts)
+        row = PushToken(token=token, user_id=user.id, platform=platform, online_alerts=online_alerts, web_sub=web_sub)
         db.add(row)
     else:  # same phone: maybe another account signed in, or the user changed the switch
         row.user_id, row.platform, row.online_alerts = user.id, platform, online_alerts
+        if web_sub is not None:
+            row.web_sub = web_sub
     await db.commit()
     return row
 
@@ -58,6 +87,46 @@ async def send(messages: list[dict]) -> list[dict]:
                 log.warning("push send failed: %s", e)
                 tickets += [{"status": "error", "message": str(e), "details": {"error": "SendFailed"}}] * len(chunk)
     return tickets
+
+
+WEB_CONCURRENCY = 10
+
+
+def vapid_subject() -> str:
+    """Contact for push services: VAPID_SUBJECT, else the site (https) or the email sender address."""
+    if settings.vapid_subject:
+        return settings.vapid_subject
+    if settings.public_base_url.startswith("https://"):
+        return settings.public_base_url
+    return "mailto:" + (parseaddr(settings.email_from)[1] or "admin@localhost")
+
+
+def _web_one(sub: dict, payload: str) -> dict:
+    try:
+        webpush(sub, data=payload, vapid_private_key=settings.vapid_private_key,
+                vapid_claims={"sub": vapid_subject()}, ttl=6 * 3600, timeout=15)
+        return {"status": "ok"}
+    except WebPushException as e:
+        code = getattr(e.response, "status_code", None)
+        if code in (404, 410):  # the browser unsubscribed or the subscription expired
+            return {"status": "error", "details": {"error": "DeviceNotRegistered"}}
+        return {"status": "error", "message": str(e)[:200]}
+    except Exception as e:  # noqa: BLE001 - network trouble: try again next time
+        return {"status": "error", "message": str(e)[:200]}
+
+
+async def send_web(subs: list[dict], messages: list[dict]) -> list[dict]:
+    """Web push to browsers; same ticket shape as send()."""
+    if not web_enabled():
+        return [{"status": "error", "message": "web push is off"}] * len(subs)
+    sem = asyncio.Semaphore(WEB_CONCURRENCY)
+
+    async def one(sub: dict, m: dict) -> dict:
+        payload = json.dumps({"title": m["title"], "body": m["body"], "data": m.get("data") or {}})
+        async with sem:
+            return await asyncio.to_thread(_web_one, sub, payload)
+
+    return list(await asyncio.gather(*(one(s, m) for s, m in zip(subs, messages))))
 
 
 def online_message(token: str, count: int) -> dict:
@@ -95,7 +164,15 @@ async def send_online_alerts(db: AsyncSession) -> int:
 
 async def _deliver(db: AsyncSession, rows: list[PushToken], messages: list[dict], now) -> tuple[int, int]:
     """Send, stamp last_alert_at on delivered phones and forget uninstalled ones. Returns (sent, removed)."""
-    tickets = await send(messages)
+    web = [i for i, r in enumerate(rows) if r.web_sub]
+    phones = [i for i, r in enumerate(rows) if not r.web_sub]
+    tickets: list[dict] = [{}] * len(rows)
+    if phones:
+        for i, t in zip(phones, await send([messages[i] for i in phones])):
+            tickets[i] = t
+    if web:
+        for i, t in zip(web, await send_web([rows[i].web_sub for i in web], [messages[i] for i in web])):
+            tickets[i] = t
     gone, sent = [], []
     for r, t in zip(rows, tickets):
         if t.get("status") == "ok":
@@ -112,11 +189,12 @@ async def _deliver(db: AsyncSession, rows: list[PushToken], messages: list[dict]
 
 def _audience():
     now = utcnow()
-    return select(PushToken).join(User, User.id == PushToken.user_id).where(
+    q = select(PushToken).join(User, User.id == PushToken.user_id).where(
         PushToken.online_alerts.is_(True),
         User.permanently_banned.is_(False),
         or_(User.banned_until.is_(None), User.banned_until < now),
     )
+    return q if web_enabled() else q.where(PushToken.web_sub.is_(None))
 
 
 async def audience_size(db: AsyncSession) -> int:
