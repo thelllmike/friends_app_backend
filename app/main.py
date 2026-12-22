@@ -8,7 +8,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from app.api import admin, auth, me, meta, premium, safety, turn
+from app.api import admin, auth, me, meta, premium, safety, turn, unsubscribe
 from app.core import cf_access
 from app.core.config import settings
 from app.core.errors import install_error_handlers
@@ -40,7 +40,8 @@ app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_cr
                    allow_methods=["*"], allow_headers=["*"])
 install_error_handlers(app)
 
-for r in (meta.router, auth.router, me.router, turn.router, safety.router, premium.router, admin.router, ws_router.router):
+for r in (meta.router, auth.router, me.router, turn.router, safety.router, premium.router, admin.router,
+          unsubscribe.router, ws_router.router):
     app.include_router(r)
 
 # In production Caddy serves /media directly from the shared volume; this is a dev convenience.
