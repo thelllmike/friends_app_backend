@@ -5,6 +5,7 @@ import smtplib
 import uuid
 from datetime import timedelta
 
+import pytest
 from sqlalchemy import select, update
 
 from app.core.db import SessionLocal
@@ -14,6 +15,13 @@ from app.services import email
 from tests.helpers import client, signup
 from tests.test_step6_admin import ANALYST, ROOT, admin_headers
 from tests.test_step8_nudity import reset_connections
+
+
+@pytest.fixture(autouse=True)
+async def _drop_connections():
+    """Close in-process DB/Redis connections even when a test fails, so the next test's event loop is clean."""
+    yield
+    await reset_connections()
 
 
 def new_user(c) -> uuid.UUID:
@@ -106,9 +114,9 @@ def test_admin_email_api():
 
 async def test_paused_campaign_continues_with_only_the_rest(monkeypatch):
     """The provider refuses for a while -> pause; Continue sends only to users who didn't get it yet."""
-    tag = uuid.uuid4().hex[:8]
+    tag, n_users = uuid.uuid4().hex[:8], email.PAUSE_AFTER + 2  # enough to pause even on an empty database
     with client() as c:
-        ids = [new_user(c) for _ in range(3)]
+        ids = [new_user(c) for _ in range(n_users)]
     for n, uid in enumerate(ids):
         await set_user(uid, email=f"r{n}-{tag}@example.com")
     monkeypatch.setattr(email.settings, "email_per_second", 1000)
@@ -138,7 +146,7 @@ async def test_paused_campaign_continues_with_only_the_rest(monkeypatch):
     p = await email.progress()
     assert left == p["total"] - 1 and p["status"] == "done"
     assert sent.count(first) == 1  # nobody gets it twice
-    assert {f"r{n}-{tag}@example.com" for n in range(3)} <= set(sent)
+    assert {f"r{n}-{tag}@example.com" for n in range(n_users)} <= set(sent)
     await reset_connections()
 
 
