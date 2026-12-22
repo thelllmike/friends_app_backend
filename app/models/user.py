@@ -27,6 +27,7 @@ class User(TimestampMixin, Base):
     # Contact (from identity providers)
     email: Mapped[str | None] = mapped_column(String(255), index=True)
     phone: Mapped[str | None] = mapped_column(String(20), index=True)
+    email_opt_out: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")  # unsubscribed from emails
     # Consent (required on signup)
     age_confirmed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     terms_accepted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

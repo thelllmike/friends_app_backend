@@ -50,6 +50,19 @@ class Settings(BaseSettings):
     otp_max_attempts: int = 5
     otp_dev_echo: bool = False  # return the code in the API response (dev only!)
 
+    # Email (admin "send an email to all users"). Any SMTP provider: Brevo, Resend, Amazon SES, Hostinger…
+    smtp_host: str = ""  # empty = email is off
+    smtp_port: int = 587
+    smtp_security: str = "starttls"  # starttls (port 587) | ssl (port 465) | none
+    smtp_user: str = ""
+    smtp_password: str = ""
+    email_from: str = ""  # e.g. "Friends <hello@friendstv.tech>"
+    email_reply_to: str = ""
+    email_per_second: float = 5  # stay under the provider's sending limit
+    # "Hide My Email" addresses from Sign in with Apple only deliver once the sending domain is registered
+    # with Apple (developer.apple.com > Certificates, IDs & Profiles > Services > Sign in with Apple for Email).
+    email_include_apple_relay: bool = False
+
     # TURN (coturn use-auth-secret)
     turn_secret: str = "change-me-turn"
     turn_host: str = "turn.example.com"

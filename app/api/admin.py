@@ -20,7 +20,7 @@ from app.models.safety import Ban, Report, ReportEvidence
 from app.models.user import User
 from app.schemas import admin as s
 from app.schemas.user import photo_url
-from app.services import app_settings, billing, moderation, presence, push, stats
+from app.services import app_settings, billing, email, moderation, presence, push, stats
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 STATS = Depends(require_permission("stats:read"))
@@ -341,6 +341,56 @@ async def push_broadcast(body: s.PushBroadcast, db: AsyncSession = Depends(get_d
         raise AppError(429, "too_soon", f"You can send another notification in {(wait + 59) // 60} min")
     sent, removed = await push.broadcast(db, title, text)
     return {"sent": sent, "removed": removed}
+
+
+# ---- email -------------------------------------------------------------------------------------
+
+EMAIL_GAP = 24 * 60 * 60  # seconds between emails to everyone
+
+
+def _email_parts(body: s.EmailContent) -> tuple[str, str, str, str]:
+    subject, text, button = body.subject.strip(), body.body.strip(), body.button_text.strip()
+    if not subject or not text or not button:
+        raise AppError(422, "empty_message", "Write a subject and a message")
+    return subject, text, button, body.button_url or email.app_url()
+
+
+def _need_smtp() -> None:
+    if not email.configured():
+        raise AppError(409, "email_off", "Email isn't set up on the server yet (SMTP_HOST and EMAIL_FROM)")
+
+
+@router.get("/email", dependencies=[STATS])
+async def email_status(db: AsyncSession = Depends(get_db)) -> dict:
+    return {"configured": email.configured(), **await email.audience_size(db), "app_url": email.app_url(),
+            "next_send_in": max(0, await redis.ttl("email:broadcast")), "campaign": await email.progress()}
+
+
+@router.post("/email/test")
+async def email_test(body: s.EmailTest, admin: AdminUser = SETTINGS) -> dict:
+    _need_smtp()
+    subject, text, button, url = _email_parts(body)
+    if not await hit(f"email_test:{admin.id}", 10, 3600):
+        raise AppError(429, "too_many", "Too many test emails, try again in an hour")
+    to = str(body.to or admin.email)
+    try:
+        await email.send_one(to, f"[Test] {subject}", text, button, url)
+    except Exception as e:  # noqa: BLE001 - show the SMTP problem to the admin
+        raise AppError(502, "email_failed", f"Couldn't send: {e}") from e
+    return {"sent_to": to}
+
+
+@router.post("/email/broadcast", dependencies=[SETTINGS])
+async def email_broadcast(body: s.EmailContent) -> dict:
+    _need_smtp()
+    subject, text, button, url = _email_parts(body)
+    if await email.running():
+        raise AppError(409, "already_sending", "An email is still being sent")
+    if not await redis.set("email:broadcast", "1", nx=True, ex=EMAIL_GAP):
+        wait = max(1, await redis.ttl("email:broadcast"))
+        raise AppError(429, "too_soon", f"You can email everyone again in {(wait + 3599) // 3600} h")
+    total = await email.start_campaign(subject, text, button, url)
+    return {"total": total}
 
 
 # ---- settings & plans ----------------------------------------------------------------------------

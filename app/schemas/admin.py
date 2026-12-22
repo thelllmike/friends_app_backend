@@ -52,3 +52,14 @@ class PlanUpdate(BaseModel):
 class PushBroadcast(BaseModel):
     title: str = Field(min_length=1, max_length=60)
     body: str = Field(min_length=1, max_length=180)
+
+
+class EmailContent(BaseModel):
+    subject: str = Field(min_length=1, max_length=120)
+    body: str = Field(min_length=1, max_length=5000)
+    button_text: str = Field(default="Open Friends", min_length=1, max_length=40)
+    button_url: str | None = Field(default=None, max_length=500, pattern=r"^https?://\S+$")  # default: the web app
+
+
+class EmailTest(EmailContent):
+    to: EmailStr | None = None  # default: the signed-in admin's own address
