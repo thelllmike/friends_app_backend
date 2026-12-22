@@ -173,6 +173,14 @@ async def send_one(to: str, subject: str, body: str, button_text: str, button_ur
 
 
 # ---- campaign ----------------------------------------------------------------------------------
+# Who already got the current campaign is kept in DONE, so a send that stopped (server restart, deploy, or
+# Zoho refusing for a while) continues with only the rest: automatically after a restart (scheduler), or
+# with "Continue sending" in the admin panel after a pause.
+
+DONE = "email:campaign:done"  # user ids that got it (or whose address was refused for good)
+PAUSE_AFTER = 5  # failures in a row = the provider is refusing (limit reached): pause instead of failing everyone
+RESUMABLE = ("interrupted", "stopped", "paused")
+
 
 async def progress() -> dict | None:
     p = await redis.hgetall(PROGRESS)
@@ -183,6 +191,11 @@ async def progress() -> dict | None:
         p[k] = int(p.get(k) or 0)
     if p.get("status") == "running" and not await redis.exists(ALIVE):
         p["status"] = "interrupted"
+    # Sends started before recipients were recorded can't continue without emailing everyone again.
+    p["resumable"] = p.get("status") in RESUMABLE and "body" in p
+    for k in ("body", "button_text", "button_url"):
+        p.pop(k, None)  # the admin panel only needs the status
+    p["remaining"] = max(0, p["total"] - await redis.scard(DONE)) if p["resumable"] else 0
     return p
 
 
@@ -190,22 +203,62 @@ async def running() -> bool:
     return bool(await redis.exists(ALIVE))
 
 
-async def start_campaign(subject: str, body: str, button_text: str, button_url: str) -> int:
-    """Start sending in the background. Returns how many users it will go to."""
-    async with SessionLocal() as db:
-        rows = [(uid, em) for uid, em in (await db.execute(_audience())).all()]
-    await redis.delete(PROGRESS)
-    await redis.hset(PROGRESS, mapping={"status": "running", "subject": subject, "total": len(rows), "sent": 0,
-                                        "failed": 0, "started_at": utcnow().isoformat(), "finished_at": ""})
-    await redis.set(ALIVE, "1", ex=120)
-    task = asyncio.create_task(_run(rows, subject, body, button_text, button_url))
+def _launch(rows: list[tuple[uuid.UUID, str]]) -> None:
+    task = asyncio.create_task(_run(rows))
     _tasks.add(task)
     task.add_done_callback(_tasks.discard)
+
+
+async def _audience_rows() -> list[tuple[uuid.UUID, str]]:
+    async with SessionLocal() as db:
+        return [(uid, em) for uid, em in (await db.execute(_audience().order_by(User.created_at, User.id))).all()]
+
+
+async def start_campaign(subject: str, body: str, button_text: str, button_url: str) -> int:
+    """Start sending in the background. Returns how many users it will go to."""
+    rows = await _audience_rows()
+    await redis.delete(PROGRESS, DONE)
+    await redis.hset(PROGRESS, mapping={"status": "running", "subject": subject, "body": body, "button_text": button_text,
+                                        "button_url": button_url, "total": len(rows), "sent": 0, "failed": 0,
+                                        "last_error": "", "started_at": utcnow().isoformat(), "finished_at": ""})
+    await redis.set(ALIVE, "1", ex=120)
+    _launch(rows)
     return len(rows)
 
 
-async def _run(rows: list[tuple[uuid.UUID, str]], subject: str, body: str, button_text: str, button_url: str) -> None:
-    mailer, sent, failed = Mailer(), 0, 0
+async def resume() -> int:
+    """Continue a campaign that stopped: only users who haven't got it yet (including people who signed up
+    since). Returns how many are left; 0 if there is nothing to continue."""
+    p = await progress()
+    if not p or not p["resumable"]:
+        return 0
+    if not await redis.set(ALIVE, "1", nx=True, ex=120):
+        return 0  # another worker just picked it up
+    done = await redis.smembers(DONE)
+    rows = [(uid, em) for uid, em in await _audience_rows() if str(uid) not in done]
+    if not rows:
+        await redis.delete(ALIVE)
+        await redis.hset(PROGRESS, mapping={"status": "done", "finished_at": utcnow().isoformat()})
+        return 0
+    await redis.hset(PROGRESS, mapping={"status": "running", "total": len(done) + len(rows), "last_error": ""})
+    _launch(rows)
+    log.info("email campaign continues: %s left", len(rows))
+    return len(rows)
+
+
+async def resume_after_restart() -> None:
+    """Scheduler job: a campaign cut off by a restart or deploy carries on by itself (not one paused because the
+    provider was refusing: that waits for the admin)."""
+    p = await progress()
+    if p and p["resumable"] and p["status"] in ("interrupted", "stopped"):
+        await resume()
+
+
+async def _run(rows: list[tuple[uuid.UUID, str]]) -> None:
+    c = await redis.hgetall(PROGRESS)
+    subject, body, button_text, button_url = c["subject"], c["body"], c["button_text"], c["button_url"]
+    sent, failed = int(c.get("sent") or 0), int(c.get("failed") or 0)
+    mailer, in_a_row, last_error = Mailer(), 0, ""
     gap = 1 / max(settings.email_per_second, 0.1)
     status = "done"
     try:
@@ -214,25 +267,46 @@ async def _run(rows: list[tuple[uuid.UUID, str]], subject: str, body: str, butto
             try:
                 await asyncio.to_thread(mailer.send, build(to, subject, body, button_text, button_url, unsub_url(uid)))
                 sent += 1
-            except smtplib.SMTPRecipientsRefused:
-                failed += 1  # bad address: skip it
-            except smtplib.SMTPAuthenticationError:
-                log.exception("email: SMTP login failed, stopping")
-                status = "failed"
+                in_a_row = 0
+                await redis.sadd(DONE, str(uid))
+            except smtplib.SMTPRecipientsRefused as e:
+                failed += 1  # bad address: skip it for good
+                last_error = _smtp_error(e)
+                await redis.sadd(DONE, str(uid))
+            except smtplib.SMTPAuthenticationError as e:
+                log.error("email: SMTP login failed, stopping: %s", e)
+                status, last_error = "failed", "SMTP login failed: check SMTP_USER / SMTP_PASSWORD"
                 break
-            except Exception:  # noqa: BLE001 - one bad send must not stop the rest
-                log.exception("email to user %s failed", uid)
+            except Exception as e:  # noqa: BLE001 - one bad send must not stop the rest
+                log.warning("email to user %s failed: %s", uid, e)
                 failed += 1
+                in_a_row += 1
+                last_error = _smtp_error(e)
+                await asyncio.to_thread(mailer.close)  # start the next try on a fresh connection
+                if in_a_row >= PAUSE_AFTER:  # the provider is refusing: stop and keep the rest for later
+                    log.error("email campaign paused after %s failures in a row: %s", in_a_row, last_error)
+                    status = "paused"
+                    break
             if i % 10 == 9 or i == len(rows) - 1:
-                await redis.hset(PROGRESS, mapping={"sent": sent, "failed": failed})
+                await redis.hset(PROGRESS, mapping={"sent": sent, "failed": failed, "last_error": last_error})
                 await redis.set(ALIVE, "1", ex=120)
             await asyncio.sleep(max(0.0, gap - (time.monotonic() - t0)))
     except asyncio.CancelledError:
-        status = "stopped"
+        status = "stopped"  # shutting down: the next server start continues it
         raise
     finally:
         await asyncio.to_thread(mailer.close)
         await redis.delete(ALIVE)
-        await redis.hset(PROGRESS, mapping={"status": status, "sent": sent, "failed": failed,
+        await redis.hset(PROGRESS, mapping={"status": status, "sent": sent, "failed": failed, "last_error": last_error,
                                             "finished_at": utcnow().isoformat()})
-        log.info("email campaign %s: sent %s, failed %s of %s", status, sent, failed, len(rows))
+        log.info("email campaign %s: sent %s, failed %s", status, sent, failed)
+
+
+def _smtp_error(e: Exception) -> str:
+    """The provider's own words, e.g. Zoho's '550 5.4.6 Unusual sending activity detected'."""
+    code, msg = getattr(e, "smtp_code", None), getattr(e, "smtp_error", None)
+    if isinstance(e, smtplib.SMTPRecipientsRefused) and e.recipients:
+        code, msg = next(iter(e.recipients.values()))
+    if isinstance(msg, bytes):
+        msg = msg.decode(errors="replace")
+    return (f"{code} {msg}" if code else str(e) or type(e).__name__)[:300]
