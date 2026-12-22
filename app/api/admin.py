@@ -393,6 +393,18 @@ async def email_broadcast(body: s.EmailContent) -> dict:
     return {"total": total}
 
 
+@router.post("/email/resume", dependencies=[SETTINGS])
+async def email_resume() -> dict:
+    """Continue the last email after a pause: only users who haven't got it yet."""
+    _need_smtp()
+    if await email.running():
+        raise AppError(409, "already_sending", "An email is still being sent")
+    left = await email.resume()
+    if not left:
+        raise AppError(409, "nothing_to_resume", "There's nothing left to send for the last email")
+    return {"remaining": left}
+
+
 # ---- settings & plans ----------------------------------------------------------------------------
 
 @router.get("/settings", dependencies=[STATS])
